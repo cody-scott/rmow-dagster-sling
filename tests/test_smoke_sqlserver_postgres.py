@@ -1,6 +1,10 @@
-"""Smoke test against real databases: SQL Server (Change Tracking) -> Postgres, through Dagster and Sling.
+"""Smoke tests against real databases: SQL Server (Change Tracking) -> Postgres, through Dagster and Sling.
 
-Nothing is faked. Skipped unless SMOKE_MSSQL_HOST is set. To run locally:
+Every path a run can take is exercised against a real SQL Server, so Change Tracking's own behaviour
+(what CHANGETABLE reports for each kind of change) is tested, not assumed. Each test gets a fresh
+source database, a fresh target schema and a fresh Dagster instance.
+
+Skipped unless SMOKE_MSSQL_HOST is set. To run locally:
 
     docker run -d --name smoke-mssql -e ACCEPT_EULA=Y -e 'MSSQL_SA_PASSWORD=Smoke_Test_Pw1!' \
         -p 14333:1433 mcr.microsoft.com/mssql/server:2022-latest
@@ -17,6 +21,14 @@ from urllib.parse import quote
 import dagster as dg
 import pytest
 
+from sling_change_tracking import (
+    FULL_RELOAD_TAG,
+    VERSION_KEY,
+    SqlServerChangeTracking,
+    build_definitions,
+    change_tracked_table,
+)
+
 pytestmark = pytest.mark.skipif(not os.environ.get("SMOKE_MSSQL_HOST"), reason="SMOKE_MSSQL_HOST not set")
 
 MSSQL_HOST = os.environ.get("SMOKE_MSSQL_HOST", "localhost")
@@ -27,8 +39,14 @@ PG_PORT = int(os.environ.get("SMOKE_PG_PORT", "5432"))
 PG_PASSWORD = os.environ.get("SMOKE_PG_PASSWORD", "smoke")
 DATABASE = "smoke"
 
+MSSQL_URL = f"sqlserver://sa:{quote(MSSQL_PASSWORD, safe='')}@{MSSQL_HOST}:{MSSQL_PORT}"
+PG_URL = f"postgres://postgres:{quote(PG_PASSWORD, safe='')}@{PG_HOST}:{PG_PORT}/postgres?sslmode=disable"
 
-def mssql_connect(database="master", wait_seconds=180):
+
+# ---------------------------------------------------------------- database helpers
+
+
+def mssql_connect(database, wait_seconds=180):
     import pytds
 
     deadline = time.monotonic() + wait_seconds
@@ -55,10 +73,65 @@ def pg(sql):
         return cur.fetchall() if cur.description else None
 
 
-@pytest.fixture
-def env(monkeypatch):
-    from sling_change_tracking import VERSION_KEY, build_definitions, change_tracked_table
+def target_columns(table):
+    return [r[0] for r in pg(
+        "select column_name from information_schema.columns "
+        f"where table_schema = 'landing' and table_name = '{table}' order by ordinal_position"
+    )]
 
+
+# ---------------------------------------------------------------- harness
+
+
+class Smoke:
+    """Source tables, their specs, and one Dagster instance that keeps state across runs."""
+
+    def __init__(self):
+        self.specs: dict[str, object] = {}
+        self.instance = dg.DagsterInstance.ephemeral()
+        self.source = SqlServerChangeTracking()
+
+    def create_table(self, table, ddl, primary_key, columns, *, track=True, **spec_options):
+        """Create a source table (with Change Tracking unless track=False) and register its spec."""
+        name = table.split(".")[1]
+        mssql(f"create table {table} ({ddl}, constraint pk_{name} primary key ({', '.join(primary_key)}))")
+        if track:
+            mssql(f"alter table {table} enable change_tracking")
+        options = dict(source_conn="SMOKE_MSSQL", target_conn="SMOKE_PG", target_schema="landing",
+                       asset_key_prefix=["smoke"])
+        self.specs[table] = change_tracked_table(table, primary_key, columns, **{**options, **spec_options})
+
+    def run(self, tags=None, expect_success=True):
+        defs = build_definitions(list(self.specs.values()), source=self.source)
+        result = defs.resolve_implicit_global_asset_job_def().execute_in_process(
+            instance=self.instance, tags=tags or {}, raise_on_error=False
+        )
+        if expect_success is not None:
+            assert result.success == expect_success, self.failures(result) or "run unexpectedly succeeded"
+        return result
+
+    def md(self, table):
+        """Latest materialization metadata for a source table, or None if it never materialized."""
+        entry = self.instance.get_latest_materialization_event(self.specs[table].asset_key)
+        if entry is None:
+            return None
+        md = entry.asset_materialization.metadata
+        return {
+            "mode": md["change_tracking_mode"].text,
+            "version": md[VERSION_KEY].value,
+            "previous": md["change_tracking_previous_version"].value,
+            "rows": md["rows_loaded"].value,
+        }
+
+    @staticmethod
+    def failures(result):
+        return "\n".join(
+            e.step_failure_data.error.message for e in result.get_step_failure_events() if e.step_failure_data.error
+        )
+
+
+@pytest.fixture
+def smoke(monkeypatch):
     mssql(f"""
         if db_id('{DATABASE}') is not null
         begin
@@ -68,108 +141,332 @@ def env(monkeypatch):
         create database [{DATABASE}];
         alter database [{DATABASE}] set change_tracking = on (change_retention = 2 days, auto_cleanup = on);
     """, database="master")
-    mssql("""
-        create table dbo.JOBS (id int not null, job_date date not null, col_a varchar(20), col_b int,
-                               constraint pk_jobs primary key (id, job_date));
-        create table dbo.CASES (case_id int not null primary key, status varchar(20));
-        alter table dbo.JOBS enable change_tracking;
-        alter table dbo.CASES enable change_tracking;
-        insert dbo.JOBS values (1, '2026-12-01', 'a', 10), (2, '2026-12-02', 'b', 20), (3, '2026-12-03', 'c', 30);
-        insert dbo.CASES values (10, 'open'), (11, 'open');
-    """)
     pg("drop schema if exists landing cascade")
-
     # The database goes in ?database=, not the path (a path segment is an instance name).
-    monkeypatch.setenv(
-        "SMOKE_MSSQL",
-        f"sqlserver://sa:{quote(MSSQL_PASSWORD, safe='')}@{MSSQL_HOST}:{MSSQL_PORT}"
-        f"?database={DATABASE}&encrypt=disable",
+    monkeypatch.setenv("SMOKE_MSSQL", f"{MSSQL_URL}?database={DATABASE}&encrypt=disable")
+    monkeypatch.setenv("SMOKE_PG", PG_URL)
+    return Smoke()
+
+
+@pytest.fixture
+def jobs(smoke):
+    """dbo.JOBS: composite key, three rows."""
+    smoke.create_table(
+        "dbo.JOBS", "id int not null, job_date date not null, col_a varchar(20), col_b int",
+        ["id", "job_date"], ["col_a", "col_b"],
     )
-    monkeypatch.setenv(
-        "SMOKE_PG",
-        f"postgres://postgres:{quote(PG_PASSWORD, safe='')}@{PG_HOST}:{PG_PORT}/postgres?sslmode=disable",
-    )
-
-    common = dict(source_conn="SMOKE_MSSQL", target_conn="SMOKE_PG", target_schema="landing",
-                  asset_key_prefix=["smoke"])
-    specs = [
-        change_tracked_table("dbo.JOBS", ["id", "job_date"], ["col_a", "col_b"], **common),
-        change_tracked_table("dbo.CASES", ["case_id"], ["status"], **common),
-    ]
-    job = build_definitions(specs).resolve_implicit_global_asset_job_def()
-    instance = dg.DagsterInstance.ephemeral()
-
-    class Env:
-        def run(self, tags=None):
-            result = job.execute_in_process(instance=instance, tags=tags or {}, raise_on_error=False)
-            assert result.success
-            return {t: self.metadata(t) for t in ("jobs", "cases")}
-
-        def metadata(self, table):
-            entry = instance.get_latest_materialization_event(dg.AssetKey(["smoke", "dbo", table]))
-            md = entry.asset_materialization.metadata
-            return {
-                "mode": md["change_tracking_mode"].text,
-                "version": md[VERSION_KEY].value,
-                "rows": md["rows_loaded"].value,
-            }
-
-        def jobs(self):
-            return pg("select id, job_date::text, col_a, col_b, change_op from landing.dbo__jobs order by id")
-
-        def cases(self):
-            return pg("select case_id, status, change_op from landing.dbo__cases order by case_id")
-
-    return Env()
+    mssql("insert dbo.JOBS values (1, '2026-12-01', 'a', 10), (2, '2026-12-02', 'b', 20), (3, '2026-12-03', 'c', 30)")
+    return lambda: pg("select id, job_date::text, col_a, col_b, change_op from landing.dbo__jobs order by id, job_date")
 
 
-def test_sqlserver_to_postgres_lifecycle(env):
-    from sling_change_tracking import FULL_RELOAD_TAG
+@pytest.fixture
+def cases(smoke):
+    """dbo.CASES: single-column key, two rows."""
+    smoke.create_table("dbo.CASES", "case_id int not null, status varchar(20)", ["case_id"], ["status"])
+    mssql("insert dbo.CASES values (10, 'open'), (11, 'open')")
+    return lambda: pg("select case_id, status, change_op from landing.dbo__cases order by case_id")
 
-    # 1. first run: snapshot
-    md = env.run()
-    assert md["jobs"]["mode"] == "full-refresh" and md["jobs"]["rows"] == 3
-    snapshot_version = md["jobs"]["version"]
-    assert env.jobs() == [
+
+# ---------------------------------------------------------------- run paths
+
+
+def test_first_run_snapshots_every_table(smoke, jobs, cases):
+    smoke.run()
+    for table, rows in (("dbo.JOBS", 3), ("dbo.CASES", 2)):
+        md = smoke.md(table)
+        assert md["mode"] == "full-refresh" and md["previous"] == -1 and md["rows"] == rows
+    assert jobs() == [
         (1, "2026-12-01", "a", 10, "I"),
         (2, "2026-12-02", "b", 20, "I"),
         (3, "2026-12-03", "c", 30, "I"),
     ]
-    assert env.cases() == [(10, "open", "I"), (11, "open", "I")]
+    assert cases() == [(10, "open", "I"), (11, "open", "I")]
+    assert target_columns("dbo__jobs") == [
+        "id", "job_date", "col_a", "col_b", "change_op", "change_version", "_sling_loaded_at",
+    ]
+    # snapshot rows carry the version the snapshot started from
+    version = smoke.md("dbo.JOBS")["version"]
+    assert pg("select distinct change_version from landing.dbo__jobs") == [(version,)]
 
-    # 2. a year-old late row, an update and a delete: merged on the key, delete kept as a soft delete
+
+def test_incremental_merges_inserts_updates_and_soft_deletes(smoke, jobs, cases):
+    smoke.run()
+    snapshot_version = smoke.md("dbo.JOBS")["version"]
+
     mssql("""
-        insert dbo.JOBS values (4, '2025-12-10', 'late', 40);
+        insert dbo.JOBS values (4, '2025-12-10', 'late', 40);  -- a year-old business date
         update dbo.JOBS set col_a = 'a2' where id = 1;
         delete dbo.JOBS where id = 2;
         update dbo.CASES set status = 'closed' where case_id = 10;
     """)
-    md = env.run()
-    assert md["jobs"]["mode"] == "incremental" and md["jobs"]["rows"] == 3
-    assert md["jobs"]["version"] > snapshot_version
-    assert env.jobs() == [
+    smoke.run()
+
+    md = smoke.md("dbo.JOBS")
+    assert md["mode"] == "incremental" and md["rows"] == 3
+    assert md["previous"] == snapshot_version and md["version"] > snapshot_version
+    assert jobs() == [
         (1, "2026-12-01", "a2", 10, "U"),
-        (2, "2026-12-02", None, None, "D"),
-        (3, "2026-12-03", "c", 30, "I"),
+        (2, "2026-12-02", None, None, "D"),  # soft delete: key kept, data columns null
+        (3, "2026-12-03", "c", 30, "I"),     # untouched snapshot row
         (4, "2025-12-10", "late", 40, "I"),
     ]
-    assert env.cases() == [(10, "closed", "U"), (11, "open", "I")]
+    assert cases() == [(10, "closed", "U"), (11, "open", "I")]
+    # change rows carry their own CT version, newer than the snapshot
+    assert pg("select change_version from landing.dbo__jobs where id = 1")[0][0] > snapshot_version
 
-    # 3. no source changes: nothing loaded, target unchanged
-    before = env.jobs()
-    md = env.run()
-    assert md["jobs"]["mode"] == "incremental" and md["jobs"]["rows"] == 0
-    assert env.jobs() == before
 
-    # 4. forced full reload: table rebuilt from the source, soft-deleted row gone
-    md = env.run({FULL_RELOAD_TAG: "true"})
-    assert md["jobs"]["mode"] == "full-refresh"
-    assert env.jobs() == [
-        (1, "2026-12-01", "a2", 10, "I"),
+def test_run_with_no_changes_loads_nothing(smoke, jobs):
+    smoke.run()
+    before = jobs()
+    version = smoke.md("dbo.JOBS")["version"]
+
+    smoke.run()
+
+    md = smoke.md("dbo.JOBS")
+    assert md == {"mode": "incremental", "version": version, "previous": version, "rows": 0}
+    assert jobs() == before
+
+
+def test_full_reload_tag_rebuilds_the_table_and_drops_soft_deletes(smoke, jobs):
+    smoke.run()
+    mssql("delete dbo.JOBS where id = 2; update dbo.JOBS set col_a = 'a2' where id = 1")
+    smoke.run()
+    assert len(jobs()) == 3  # includes the soft-deleted row
+
+    smoke.run({FULL_RELOAD_TAG: "true"})
+
+    assert smoke.md("dbo.JOBS")["mode"] == "full-refresh"
+    assert jobs() == [(1, "2026-12-01", "a2", 10, "I"), (3, "2026-12-03", "c", 30, "I")]
+
+    # incremental runs resume from the reload's version
+    mssql("update dbo.JOBS set col_b = 31 where id = 3")
+    smoke.run()
+    assert smoke.md("dbo.JOBS")["mode"] == "incremental"
+    assert jobs()[-1] == (3, "2026-12-03", "c", 31, "U")
+
+
+def test_full_reload_tag_is_case_insensitive_and_other_values_are_ignored(smoke, jobs):
+    smoke.run()
+    smoke.run({FULL_RELOAD_TAG: "false"})
+    assert smoke.md("dbo.JOBS")["mode"] == "incremental"
+    smoke.run({FULL_RELOAD_TAG: "TRUE"})
+    assert smoke.md("dbo.JOBS")["mode"] == "full-refresh"
+
+
+def test_retention_exceeded_fails_that_table_only_and_full_reload_recovers(smoke, jobs, cases):
+    smoke.run()
+    jobs_version = smoke.md("dbo.JOBS")["version"]
+
+    # A change is made, then its history is discarded before the next run (re-enabling Change
+    # Tracking does this, the same as cleanup past retention). The run can't see that change.
+    mssql("""
+        update dbo.JOBS set col_a = 'lost?' where id = 1;
+        alter table dbo.JOBS disable change_tracking;
+        alter table dbo.JOBS enable change_tracking;
+        insert dbo.CASES values (12, 'new');
+    """)
+    result = smoke.run(expect_success=False)
+
+    assert "older than the oldest retained version" in smoke.failures(result)
+    assert FULL_RELOAD_TAG in smoke.failures(result)
+    assert smoke.md("dbo.JOBS")["version"] == jobs_version     # not advanced
+    assert cases()[-1] == (12, "new", "I")                      # the other table still loaded
+
+    smoke.run({FULL_RELOAD_TAG: "true"})
+    assert jobs()[0] == (1, "2026-12-01", "lost?", 10, "I")
+    smoke.run()  # and back to normal incremental runs
+    assert smoke.md("dbo.JOBS")["mode"] == "incremental"
+
+
+def test_sling_failure_does_not_advance_the_version_and_the_next_run_retries(smoke, jobs):
+    smoke.run()
+    version = smoke.md("dbo.JOBS")["version"]
+
+    mssql("insert dbo.JOBS values (4, '2026-12-04', 'd', 40)")
+    mssql("exec sp_rename 'dbo.JOBS.col_b', 'col_b_renamed', 'COLUMN'")  # the changes query now fails
+    smoke.run(expect_success=False)
+    assert smoke.md("dbo.JOBS")["version"] == version
+
+    mssql("exec sp_rename 'dbo.JOBS.col_b_renamed', 'col_b', 'COLUMN'")
+    smoke.run()
+    assert smoke.md("dbo.JOBS")["previous"] == version
+    assert jobs()[-1] == (4, "2026-12-04", "d", 40, "I")
+
+
+def test_table_without_change_tracking_fails_with_a_clear_message(smoke, cases):
+    smoke.create_table("dbo.UNTRACKED", "id int not null, v int", ["id"], ["v"], track=False)
+
+    result = smoke.run(expect_success=False)
+
+    message = smoke.failures(result)
+    assert "Change Tracking is not enabled on dbo.UNTRACKED" in message
+    assert smoke.md("dbo.UNTRACKED") is None
+    assert smoke.md("dbo.CASES")["mode"] == "full-refresh"  # the other table still loaded
+
+
+def test_connection_to_the_wrong_database_fails_with_a_hint(smoke, monkeypatch, cases):
+    # Database in the URL path is read as an instance name, so this lands in master.
+    monkeypatch.setenv("SMOKE_MSSQL", f"{MSSQL_URL}/{DATABASE}?encrypt=disable")
+
+    result = smoke.run(expect_success=False)
+
+    assert "?database=" in smoke.failures(result)
+
+
+# ---------------------------------------------------------------- Change Tracking edge cases
+
+
+def test_changes_committed_during_a_run_are_left_for_the_next_run(smoke, jobs):
+    smoke.run()
+
+    class CommitDuringRun(SqlServerChangeTracking):
+        """Commits a change right after the run captures the current version."""
+
+        def get_versions(self, spec):
+            versions = super().get_versions(spec)
+            mssql("update dbo.JOBS set col_a = 'mid-run' where id = 1")
+            return versions
+
+    smoke.source = CommitDuringRun()
+    mssql("update dbo.JOBS set col_a = 'before' where id = 2")
+    smoke.run()
+    captured = smoke.md("dbo.JOBS")["version"]
+    assert jobs()[0][2] == "a"            # the mid-run change is not loaded...
+    assert jobs()[1][2] == "before"
+
+    smoke.source = SqlServerChangeTracking()
+    smoke.run()
+    assert smoke.md("dbo.JOBS")["previous"] == captured
+    assert jobs()[0][2:] == ("mid-run", 10, "U")  # ...it's picked up by the next run
+
+
+def test_change_committed_during_a_snapshot_is_reloaded_without_duplicates(smoke, jobs):
+    class CommitDuringSnapshot(SqlServerChangeTracking):
+        def get_versions(self, spec):
+            versions = super().get_versions(spec)
+            mssql("insert dbo.JOBS values (4, '2026-12-04', 'd', 40)")
+            return versions
+
+    smoke.source = CommitDuringSnapshot()
+    smoke.run()
+    assert len(jobs()) == 4  # the snapshot already sees the new row
+
+    smoke.source = SqlServerChangeTracking()
+    smoke.run()
+    assert smoke.md("dbo.JOBS")["rows"] == 1  # it's merged again, harmlessly
+    assert jobs() == [
+        (1, "2026-12-01", "a", 10, "I"),
+        (2, "2026-12-02", "b", 20, "I"),
         (3, "2026-12-03", "c", 30, "I"),
-        (4, "2025-12-10", "late", 40, "I"),
+        (4, "2026-12-04", "d", 40, "I"),
     ]
+
+
+def test_several_updates_between_runs_arrive_as_one_row_with_the_latest_values(smoke, jobs):
+    smoke.run()
+    mssql("""
+        update dbo.JOBS set col_a = 'x1' where id = 1;
+        update dbo.JOBS set col_a = 'x2' where id = 1;
+        update dbo.JOBS set col_a = 'x3', col_b = 11 where id = 1;
+    """)
+    smoke.run()
+    assert smoke.md("dbo.JOBS")["rows"] == 1
+    assert jobs()[0] == (1, "2026-12-01", "x3", 11, "U")
+
+
+def test_insert_then_update_between_runs_arrives_as_an_insert(smoke, jobs):
+    smoke.run()
+    mssql("insert dbo.JOBS values (4, '2026-12-04', 'd', 40); update dbo.JOBS set col_a = 'd2' where id = 4")
+    smoke.run()
+    assert jobs()[-1] == (4, "2026-12-04", "d2", 40, "I")
+
+
+def test_insert_then_delete_between_runs_leaves_a_tombstone(smoke, jobs):
+    smoke.run()
+    mssql("insert dbo.JOBS values (4, '2026-12-04', 'd', 40); delete dbo.JOBS where id = 4")
+    smoke.run()
+    # CT reports a delete for a key the target never saw; it lands as a soft-deleted row
+    assert jobs()[-1] == (4, "2026-12-04", None, None, "D")
+
+
+def test_delete_then_reinsert_between_runs_keeps_the_row(smoke, jobs):
+    smoke.run()
+    mssql("delete dbo.JOBS where id = 1; insert dbo.JOBS values (1, '2026-12-01', 'back', 99)")
+    smoke.run()
+    row = jobs()[0]
+    assert row[:4] == (1, "2026-12-01", "back", 99)
+    assert row[4] != "D"
+
+
+def test_primary_key_update_arrives_as_delete_of_old_key_and_insert_of_new(smoke, jobs):
+    smoke.run()
+    mssql("update dbo.JOBS set id = 30 where id = 3")
+    smoke.run()
+    rows = jobs()
+    assert (3, "2026-12-03", None, None, "D") in rows
+    assert (30, "2026-12-03", "c", 30, "I") in rows
+
+
+def test_dropped_target_table_only_gets_new_changes_until_a_full_reload(smoke, jobs):
+    # Documented in the README: an incremental run doesn't notice the target is gone.
+    smoke.run()
+    pg("drop table landing.dbo__jobs")
+    mssql("update dbo.JOBS set col_a = 'a2' where id = 1")
+
+    smoke.run()
+    assert jobs() == [(1, "2026-12-01", "a2", 10, "U")]
+
+    smoke.run({FULL_RELOAD_TAG: "true"})
+    assert len(jobs()) == 3
+
+
+# ---------------------------------------------------------------- table shapes and options
+
+
+def test_key_only_table(smoke):
+    smoke.create_table("dbo.LINKS", "a_id int not null, b_id int not null", ["a_id", "b_id"], [])
+    mssql("insert dbo.LINKS values (1, 1), (1, 2)")
+    smoke.run()
+    mssql("delete dbo.LINKS where b_id = 1; insert dbo.LINKS values (2, 2)")
+    smoke.run()
+    assert pg("select a_id, b_id, change_op from landing.dbo__links order by 1, 2") == [
+        (1, 1, "D"), (1, 2, "I"), (2, 2, "I"),
+    ]
+
+
+def test_explicit_target_object_and_loaded_at_column_turned_off(smoke):
+    smoke.create_table(
+        "dbo.ORDERS", "order_id int not null, total int", ["order_id"], ["total"],
+        target_object="landing.orders_custom", sling_env={},
+    )
+    mssql("insert dbo.ORDERS values (1, 100)")
+    smoke.run()
+    assert target_columns("orders_custom") == ["order_id", "total", "change_op", "change_version"]
+
+
+def test_unlisted_columns_are_not_replicated(smoke):
+    smoke.create_table(
+        "dbo.PEOPLE", "person_id int not null, name varchar(50), ssn varchar(11)", ["person_id"], ["name"]
+    )
+    mssql("insert dbo.PEOPLE values (1, 'Ana', '123-45-6789')")
+    smoke.run()
+    mssql("update dbo.PEOPLE set ssn = '000-00-0000' where person_id = 1")
+    smoke.run()
+    assert target_columns("dbo__people") == ["person_id", "name", "change_op", "change_version", "_sling_loaded_at"]
+
+
+def test_data_types_round_trip(smoke):
+    smoke.create_table(
+        "dbo.TYPES",
+        "id bigint not null, amount decimal(12, 4), label nvarchar(50), flag bit, "
+        "happened_at datetime2(3), day date, note varchar(max)",
+        ["id"], ["amount", "label", "flag", "happened_at", "day", "note"],
+    )
+    mssql("insert dbo.TYPES values (9000000000, 1234.5678, N'Zoë ✓ 日本', 1, '2026-12-05 13:45:01.123', '2026-02-28', null)")
+    smoke.run()
+    mssql("update dbo.TYPES set amount = -0.0001, flag = 0 where id = 9000000000")
+    smoke.run()
     assert pg(
-        "select count(*) from information_schema.columns "
-        "where table_schema = 'landing' and table_name = 'dbo__jobs' and column_name = '_sling_loaded_at'"
-    ) == [(1,)]
+        "select id, amount::text, label, flag::text, happened_at::text, day::text, note, change_op "
+        "from landing.dbo__types"
+    ) == [(9000000000, "-0.0001", "Zoë ✓ 日本", "false", "2026-12-05 13:45:01.123", "2026-02-28", None, "U")]
