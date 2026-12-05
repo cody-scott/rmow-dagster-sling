@@ -155,7 +155,11 @@ pytest
 
 The end-to-end tests run the real Sling binary and Dagster against SQLite. Only the SQL Server-specific SQL is faked.
 
-`tests/test_smoke_sqlserver_postgres.py` runs the whole thing with nothing faked: SQL Server with Change Tracking, replicated into Postgres. It covers snapshot, late insert, update, soft delete, a run with no changes, and a full reload. It's skipped unless `SMOKE_MSSQL_HOST` is set. CI runs it on every push and pull request with service containers (`.github/workflows/ci.yml`). To run it locally:
+`tests/test_smoke_sqlserver_postgres.py` runs the whole thing with nothing faked: SQL Server with Change Tracking, replicated into Postgres. It covers:
+
+- **Every run path:** first-run snapshot, incremental merge, a run with no changes, the full-reload tag, retention exceeded (only that table fails, and a full reload recovers), a Sling failure (the version isn't advanced and the next run retries), a table without Change Tracking, and a connection to the wrong database.
+- **What Change Tracking reports for each kind of change:** changes committed mid-run (left for the next run), a change committed during a snapshot (re-merged without duplicates), several updates to one row, insert then update, insert then delete (leaves a tombstone), delete then re-insert, a primary-key update (delete of the old key plus insert of the new one), and a dropped target table.
+- **Table shapes and options:** key-only tables, an explicit `target_object`, the `_sling_loaded_at` column turned off, columns left out of the config, and data types (decimal, nvarchar Unicode, bit, datetime2, date, bigint, null). It's skipped unless `SMOKE_MSSQL_HOST` is set. CI runs it on every push and pull request with service containers (`.github/workflows/ci.yml`). To run it locally:
 
 ```bash
 docker run -d --name smoke-mssql -e ACCEPT_EULA=Y -e 'MSSQL_SA_PASSWORD=Smoke_Test_Pw1!' \
