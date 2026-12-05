@@ -2,7 +2,7 @@
 
 Only the SQL Server-specific parts (version lookup and the two SQL builders) are faked.
 Each fake source table has a `ver` column that plays the role of the CT version, and the
-`ct_meta` table holds each table's min valid version.
+`change_tracking_meta` table holds each table's min valid version.
 """
 
 import sqlite3
@@ -13,10 +13,10 @@ import pytest
 from sling_change_tracking import (
     FULL_RELOAD_TAG,
     VERSION_KEY,
-    CtVersions,
+    ChangeTrackingVersions,
     SqlServerChangeTracking,
-    build_ct_definitions,
-    ct_table,
+    build_definitions,
+    change_tracked_table,
 )
 from sling import Connection
 
@@ -26,9 +26,9 @@ class FakeSqliteChangeTracking(SqlServerChangeTracking):
         name = spec.table_name.lower()
         row = Connection(spec.source_conn).exec(
             f"select (select max(ver) from {name}) as cur, "
-            f"(select min_valid from ct_meta where tbl = '{name}') as mv"
+            f"(select min_valid from change_tracking_meta where tbl = '{name}') as mv"
         )[0]
-        return CtVersions(int(row["cur"]), int(row["mv"]))
+        return ChangeTrackingVersions(int(row["cur"]), int(row["mv"]))
 
     def snapshot_sql(self, spec, current_version):
         cols = ", ".join([*spec.primary_key, *spec.columns])
@@ -48,14 +48,14 @@ class FakeSqliteChangeTracking(SqlServerChangeTracking):
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     src, tgt = tmp_path / "src.db", tmp_path / "tgt.db"
-    monkeypatch.setenv("CT_TEST_SRC", f"sqlite://{src}")
-    monkeypatch.setenv("CT_TEST_TGT", f"sqlite://{tgt}")
+    monkeypatch.setenv("CHANGE_TRACKING_TEST_SRC", f"sqlite://{src}")
+    monkeypatch.setenv("CHANGE_TRACKING_TEST_TGT", f"sqlite://{tgt}")
 
     db = sqlite3.connect(src)
     db.execute("create table jobs (id int, job_date text, col_a text, ver int)")
     db.execute("create table cases (case_id int, status text, ver int)")
-    db.execute("create table ct_meta (tbl text, min_valid int)")
-    db.executemany("insert into ct_meta values (?, ?)", [("jobs", 1), ("cases", 1)])
+    db.execute("create table change_tracking_meta (tbl text, min_valid int)")
+    db.executemany("insert into change_tracking_meta values (?, ?)", [("jobs", 1), ("cases", 1)])
     db.executemany(
         "insert into jobs values (?, ?, ?, ?)",
         [(1, "2026-12-01", "a", 1), (2, "2026-12-02", "b", 2), (3, "2026-12-03", "c", 3)],
@@ -64,14 +64,14 @@ def env(tmp_path, monkeypatch):
     db.commit()
 
     common = dict(
-        source_conn="CT_TEST_SRC", target_conn="CT_TEST_TGT",
+        source_conn="CHANGE_TRACKING_TEST_SRC", target_conn="CHANGE_TRACKING_TEST_TGT",
         target_schema="main", asset_key_prefix=["test"],
     )
     specs = [
-        ct_table("dbo.JOBS", ["id", "job_date"], ["col_a"], **common),
-        ct_table("dbo.CASES", ["case_id"], ["status"], **common),
+        change_tracked_table("dbo.JOBS", ["id", "job_date"], ["col_a"], **common),
+        change_tracked_table("dbo.CASES", ["case_id"], ["status"], **common),
     ]
-    defs = build_ct_definitions(specs, cron_schedule="0 * * * *", source=FakeSqliteChangeTracking())
+    defs = build_definitions(specs, cron_schedule="0 * * * *", source=FakeSqliteChangeTracking())
     job = defs.resolve_implicit_global_asset_job_def()
     instance = dg.DagsterInstance.ephemeral()
 
@@ -87,7 +87,7 @@ def env(tmp_path, monkeypatch):
 
         def mode(self, table):
             entry = instance.get_latest_materialization_event(dg.AssetKey(["test", "dbo", table]))
-            return entry.asset_materialization.metadata["ct_mode"].text
+            return entry.asset_materialization.metadata["change_tracking_mode"].text
 
         def target(self, sql):
             return sqlite3.connect(tgt).execute(sql).fetchall()
@@ -97,16 +97,16 @@ def env(tmp_path, monkeypatch):
 
 
 def test_definitions_have_one_asset_per_table_and_a_schedule(env):
-    defs = build_ct_definitions(
+    defs = build_definitions(
         [
-            ct_table("dbo.A", ["id"], [], source_conn="S", target_conn="T", target_schema="raw"),
-            ct_table("dbo.B", ["id"], [], source_conn="S", target_conn="T", target_schema="raw"),
+            change_tracked_table("dbo.A", ["id"], [], source_conn="S", target_conn="T", target_schema="raw"),
+            change_tracked_table("dbo.B", ["id"], [], source_conn="S", target_conn="T", target_schema="raw"),
         ],
         cron_schedule="0 * * * *",
     )
     keys = {k.to_user_string() for k in defs.resolve_asset_graph().get_all_asset_keys()}
     assert keys == {"dbo/a", "dbo/b"}
-    assert defs.resolve_schedule_def("ct_tables_schedule").cron_schedule == "0 * * * *"
+    assert defs.resolve_schedule_def("change_tracking_schedule").cron_schedule == "0 * * * *"
 
 
 def test_full_lifecycle(env):
@@ -131,7 +131,7 @@ def test_full_lifecycle(env):
     assert env.version("jobs") == 5
 
     # 4. retention exceeded on one table: that table fails, the other still loads
-    env.source.execute("update ct_meta set min_valid = 99 where tbl = 'jobs'")
+    env.source.execute("update change_tracking_meta set min_valid = 99 where tbl = 'jobs'")
     env.source.execute("insert into cases values (11, 'new', 2)")
     env.source.commit()
     result = env.run()

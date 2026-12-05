@@ -1,19 +1,19 @@
 """Print the SQL this package would run, for review or for running by hand in SSMS.
 
-    python -m sling_change_tracking preview ct_tables.yaml
-    python -m sling_change_tracking preview ct_tables.yaml --table dbo.JOBS --last-version 100 --current-version 120
-    python -m sling_change_tracking dba-setup ct_tables.yaml --user svc_sling
+    python -m sling_change_tracking preview tables.yaml
+    python -m sling_change_tracking preview tables.yaml --table dbo.JOBS --last-version 100 --current-version 120
+    python -m sling_change_tracking dba-setup tables.yaml --user svc_sling
 
 Nothing is executed; this only prints.
 """
 
 import argparse
 
-from .config import CtTable, load_ct_tables
+from .config import ChangeTrackedTable, load_tables
 from .source import SqlServerChangeTracking
 
 
-def _preview(specs: list[CtTable], last_version: int, current_version: int) -> None:
+def _preview(specs: list[ChangeTrackedTable], last_version: int, current_version: int) -> None:
     source = SqlServerChangeTracking()
     for spec in specs:
         print(f"-- ===== {spec.table} -> {spec.target_object}  (asset {spec.asset_key.to_user_string()})")
@@ -23,7 +23,7 @@ def _preview(specs: list[CtTable], last_version: int, current_version: int) -> N
         print(source.changes_sql(spec, last_version, current_version).strip(), end=";\n\n")
 
 
-def _dba_setup(specs: list[CtTable], user: str, retention_days: int) -> None:
+def _dba_setup(specs: list[ChangeTrackedTable], user: str, retention_days: int) -> None:
     print("-- Run once per database (skip if Change Tracking is already on):")
     print(
         "-- ALTER DATABASE [<database>] SET CHANGE_TRACKING = ON "
@@ -52,7 +52,7 @@ def main() -> None:
     dba.add_argument("--retention-days", type=int, default=14)
 
     args = parser.parse_args()
-    specs = load_ct_tables(args.config)
+    specs = load_tables(args.config)
 
     if args.command == "preview":
         if args.table:

@@ -4,12 +4,12 @@ from collections.abc import Sequence
 
 import dagster as dg
 
-from .config import CtTable
+from .config import ChangeTrackedTable
 from .planning import FULL_RELOAD_TAG, plan_load
 from .sling_runner import parse_rows_loaded, run_sling
 from .source import SqlServerChangeTracking
 
-VERSION_KEY = "ct_version"
+VERSION_KEY = "change_tracking_version"
 
 
 def get_last_synced_version(context: dg.AssetExecutionContext) -> int | None:
@@ -21,8 +21,8 @@ def get_last_synced_version(context: dg.AssetExecutionContext) -> int | None:
     return int(value.value) if value is not None else None
 
 
-def ct_sling_asset(
-    spec: CtTable,
+def change_tracking_asset(
+    spec: ChangeTrackedTable,
     source: SqlServerChangeTracking | None = None,
 ) -> dg.AssetsDefinition:
     """Build one Dagster asset that replicates one Change Tracking table with Sling."""
@@ -36,9 +36,9 @@ def ct_sling_asset(
         or f"Sling + Change Tracking replication of {spec.table} into {spec.target_object}.",
         pool=spec.pool,
         metadata={
-            "ct/source_table": spec.table,
-            "ct/target_object": spec.target_object,
-            "ct/primary_key": ", ".join(spec.primary_key),
+            "change_tracking/source_table": spec.table,
+            "change_tracking/target_object": spec.target_object,
+            "change_tracking/primary_key": ", ".join(spec.primary_key),
         },
     )
     def _asset(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
@@ -59,8 +59,8 @@ def ct_sling_asset(
         return dg.MaterializeResult(
             metadata={
                 VERSION_KEY: versions.current,
-                "ct_mode": plan.mode,
-                "ct_previous_version": last_version if last_version is not None else -1,
+                "change_tracking_mode": plan.mode,
+                "change_tracking_previous_version": last_version if last_version is not None else -1,
                 "rows_loaded": parse_rows_loaded(output),
             }
         )
@@ -68,19 +68,19 @@ def ct_sling_asset(
     return _asset
 
 
-def ct_sling_assets(
-    specs: Sequence[CtTable],
+def change_tracking_assets(
+    specs: Sequence[ChangeTrackedTable],
     source: SqlServerChangeTracking | None = None,
 ) -> list[dg.AssetsDefinition]:
     """One asset per table."""
-    return [ct_sling_asset(spec, source) for spec in specs]
+    return [change_tracking_asset(spec, source) for spec in specs]
 
 
-def build_ct_definitions(
-    specs: Sequence[CtTable],
+def build_definitions(
+    specs: Sequence[ChangeTrackedTable],
     *,
     cron_schedule: str | None = None,
-    schedule_name: str = "ct_tables_schedule",
+    schedule_name: str = "change_tracking_schedule",
     source: SqlServerChangeTracking | None = None,
 ) -> dg.Definitions:
     """Assets for every table, plus an optional schedule that runs them all.
@@ -88,7 +88,7 @@ def build_ct_definitions(
     Each table is its own asset and step, so one table failing (e.g. retention
     exceeded) doesn't stop the others.
     """
-    assets = ct_sling_assets(specs, source)
+    assets = change_tracking_assets(specs, source)
     schedules = []
     if cron_schedule:
         schedules.append(
