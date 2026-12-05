@@ -1,0 +1,21 @@
+# Change Tracking tables replicated by sling-change-tracking.
+# Replace the <placeholders>. Asset keys must match meta.dagster.asset_key in the dbt _sources.yml.
+
+defaults:
+  source_conn: MSSQL_SOURCE          # env var holding sqlserver://... URL
+  target_conn: SNOWFLAKE_RAW         # env var holding snowflake://... URL
+  target_schema: raw_<source>        # target_object defaults to {target_schema}.{schema}__{table}
+  asset_key_prefix: [snowflake, <source>]   # asset_key defaults to prefix + [schema, table]
+  group_name: <source>
+
+tables:
+  - table: dbo.JOBS
+    primary_key: [id, job_date]
+    columns: [col_a, col_b, col_c]
+
+  # Another table, overriding the derived names:
+  # - table: dbo.CASES
+  #   primary_key: [case_id]
+  #   columns: [status, opened_at, closed_at]
+  #   target_object: raw_<source>.cases
+  #   asset_key: [snowflake, <source>, dbo, cases]

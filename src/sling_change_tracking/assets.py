@@ -1,0 +1,97 @@
+"""Dagster assets: one asset per Change Tracking table."""
+
+from collections.abc import Sequence
+
+import dagster as dg
+
+from .config import CtTable
+from .planning import FULL_RELOAD_TAG, plan_load
+from .sling_runner import parse_rows_loaded, run_sling
+from .source import SqlServerChangeTracking
+
+VERSION_KEY = "ct_version"
+
+
+def get_last_synced_version(context: dg.AssetExecutionContext) -> int | None:
+    """The CT version the last successful run synced to, from its materialization metadata."""
+    entry = context.instance.get_latest_materialization_event(context.asset_key)
+    if entry is None or entry.asset_materialization is None:
+        return None
+    value = entry.asset_materialization.metadata.get(VERSION_KEY)
+    return int(value.value) if value is not None else None
+
+
+def ct_sling_asset(
+    spec: CtTable,
+    source: SqlServerChangeTracking | None = None,
+) -> dg.AssetsDefinition:
+    """Build one Dagster asset that replicates one Change Tracking table with Sling."""
+    source = source or SqlServerChangeTracking()
+
+    @dg.asset(
+        key=spec.asset_key,
+        group_name=spec.group_name,
+        kinds={"sling", "sqlserver"},
+        description=spec.description
+        or f"Sling + Change Tracking replication of {spec.table} into {spec.target_object}.",
+        pool=spec.pool,
+        metadata={
+            "ct/source_table": spec.table,
+            "ct/target_object": spec.target_object,
+            "ct/primary_key": ", ".join(spec.primary_key),
+        },
+    )
+    def _asset(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
+        versions = source.get_versions(spec)
+        last_version = get_last_synced_version(context)
+        full_reload = context.run.tags.get(FULL_RELOAD_TAG, "").lower() == "true"
+
+        plan = plan_load(spec, versions, last_version, full_reload, source)
+        context.log.info(
+            f"{spec.table}: mode={plan.mode}, last_version={last_version}, "
+            f"syncing to version {versions.current}"
+        )
+        context.log.debug(plan.sql)
+
+        output = run_sling(spec, plan)  # raises if Sling fails, so the version is not advanced
+        context.log.info(output[-4000:])
+
+        return dg.MaterializeResult(
+            metadata={
+                VERSION_KEY: versions.current,
+                "ct_mode": plan.mode,
+                "ct_previous_version": last_version if last_version is not None else -1,
+                "rows_loaded": parse_rows_loaded(output),
+            }
+        )
+
+    return _asset
+
+
+def ct_sling_assets(
+    specs: Sequence[CtTable],
+    source: SqlServerChangeTracking | None = None,
+) -> list[dg.AssetsDefinition]:
+    """One asset per table."""
+    return [ct_sling_asset(spec, source) for spec in specs]
+
+
+def build_ct_definitions(
+    specs: Sequence[CtTable],
+    *,
+    cron_schedule: str | None = None,
+    schedule_name: str = "ct_tables_schedule",
+    source: SqlServerChangeTracking | None = None,
+) -> dg.Definitions:
+    """Assets for every table, plus an optional schedule that runs them all.
+
+    Each table is its own asset and step, so one table failing (e.g. retention
+    exceeded) doesn't stop the others.
+    """
+    assets = ct_sling_assets(specs, source)
+    schedules = []
+    if cron_schedule:
+        schedules.append(
+            dg.ScheduleDefinition(name=schedule_name, target=assets, cron_schedule=cron_schedule)
+        )
+    return dg.Definitions(assets=assets, schedules=schedules)
