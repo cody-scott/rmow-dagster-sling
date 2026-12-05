@@ -11,13 +11,13 @@ from typing import NamedTuple
 import dagster as dg
 from sling import Connection
 
-from .config import CtTable
+from .config import ChangeTrackedTable
 
 CHANGE_OP_COLUMN = "change_op"
 CHANGE_VERSION_COLUMN = "change_version"
 
 
-class CtVersions(NamedTuple):
+class ChangeTrackingVersions(NamedTuple):
     current: int    # latest committed change in the database
     min_valid: int  # oldest version still retained for this table
 
@@ -29,7 +29,7 @@ class SqlServerChangeTracking:
     the source in tests.
     """
 
-    def get_versions(self, spec: CtTable) -> CtVersions:
+    def get_versions(self, spec: ChangeTrackedTable) -> ChangeTrackingVersions:
         rows = Connection(spec.source_conn).exec(f"""
             select
                 CHANGE_TRACKING_CURRENT_VERSION()                              as current_version,
@@ -40,11 +40,12 @@ class SqlServerChangeTracking:
         if row["current_version"] in (None, "") or row["min_valid_version"] in (None, ""):
             raise dg.Failure(
                 f"Change Tracking is not enabled on {spec.table}, "
-                "or the Sling user lacks VIEW CHANGE TRACKING permission."
+                "or the Sling user lacks VIEW CHANGE TRACKING permission, "
+                "or the connection URL points at the wrong database (use ?database=<name>)."
             )
-        return CtVersions(int(row["current_version"]), int(row["min_valid_version"]))
+        return ChangeTrackingVersions(int(row["current_version"]), int(row["min_valid_version"]))
 
-    def snapshot_sql(self, spec: CtTable, current_version: int) -> str:
+    def snapshot_sql(self, spec: ChangeTrackedTable, current_version: int) -> str:
         """Every row in the table, stamped with the version the snapshot starts from."""
         columns = _column_list("t", [*spec.primary_key, *spec.columns])
         return dedent(f"""
@@ -55,30 +56,30 @@ class SqlServerChangeTracking:
             from {_table(spec)} as t
         """).strip()
 
-    def changes_sql(self, spec: CtTable, last_version: int, current_version: int) -> str:
+    def changes_sql(self, spec: ChangeTrackedTable, last_version: int, current_version: int) -> str:
         """Rows changed after `last_version`, up to and including `current_version`.
 
         - Keys come from the change table, so deleted rows still appear
           (change_op = 'D', data columns null, because the left join finds nothing).
         - Changes newer than `current_version` are left for the next run, which starts there.
         """
-        key_columns = _column_list("ct", spec.primary_key)
+        key_columns = _column_list("changes", spec.primary_key)
         data_columns = _column_list("t", spec.columns)
-        join_on = "\n                and ".join(f"t.[{c}] = ct.[{c}]" for c in spec.primary_key)
+        join_on = "\n                and ".join(f"t.[{c}] = changes.[{c}]" for c in spec.primary_key)
         select_list = f"{key_columns},\n                {data_columns}" if spec.columns else key_columns
         return dedent(f"""
             select
                 {select_list},
-                cast(ct.SYS_CHANGE_OPERATION as varchar(1)) as {CHANGE_OP_COLUMN},
-                ct.SYS_CHANGE_VERSION                       as {CHANGE_VERSION_COLUMN}
-            from CHANGETABLE(CHANGES {_table(spec)}, {last_version}) as ct
+                cast(changes.SYS_CHANGE_OPERATION as varchar(1)) as {CHANGE_OP_COLUMN},
+                changes.SYS_CHANGE_VERSION                       as {CHANGE_VERSION_COLUMN}
+            from CHANGETABLE(CHANGES {_table(spec)}, {last_version}) as changes
             left join {_table(spec)} as t
                 on {join_on}
-            where ct.SYS_CHANGE_VERSION <= {current_version}
+            where changes.SYS_CHANGE_VERSION <= {current_version}
         """).strip()
 
 
-def _table(spec: CtTable) -> str:
+def _table(spec: ChangeTrackedTable) -> str:
     return f"[{spec.schema_name}].[{spec.table_name}]"
 
 

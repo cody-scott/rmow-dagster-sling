@@ -4,10 +4,10 @@ from typing import NamedTuple
 
 import dagster as dg
 
-from .config import CtTable
-from .source import CtVersions, SqlServerChangeTracking
+from .config import ChangeTrackedTable
+from .source import ChangeTrackingVersions, SqlServerChangeTracking
 
-FULL_RELOAD_TAG = "ct/full_reload"
+FULL_RELOAD_TAG = "change_tracking/full_reload"
 
 FULL_REFRESH = "full-refresh"
 INCREMENTAL = "incremental"
@@ -19,8 +19,8 @@ class LoadPlan(NamedTuple):
 
 
 def plan_load(
-    spec: CtTable,
-    versions: CtVersions,
+    spec: ChangeTrackedTable,
+    versions: ChangeTrackingVersions,
     last_version: int | None,
     full_reload: bool,
     source: SqlServerChangeTracking,

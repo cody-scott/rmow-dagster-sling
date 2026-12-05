@@ -1,23 +1,23 @@
 """Example Dagster definitions using sling-change-tracking.
 
 Option A (below): tables listed in YAML.
-Option B: tables built in Python with ct_table(...), shown at the bottom.
+Option B: tables built in Python with change_tracked_table(...), shown at the bottom.
 """
 
 from pathlib import Path
 
-from sling_change_tracking import build_ct_definitions, load_ct_tables
+from sling_change_tracking import build_definitions, load_tables
 
-defs = build_ct_definitions(
-    load_ct_tables(Path(__file__).parent / "ct_tables.yaml"),
+defs = build_definitions(
+    load_tables(Path(__file__).parent / "tables.yaml"),
     cron_schedule="0 * * * *",   # hourly; must run well inside CT retention
-    schedule_name="ct_tables_hourly",
+    schedule_name="change_tracking_hourly",
 )
 
 
 # Option B: in Python
 #
-# from sling_change_tracking import ct_table, build_ct_definitions
+# from sling_change_tracking import change_tracked_table, build_definitions
 #
 # common = dict(
 #     source_conn="MSSQL_SOURCE",
@@ -26,10 +26,10 @@ defs = build_ct_definitions(
 #     asset_key_prefix=["snowflake", "<source>"],
 #     group_name="<source>",
 # )
-# defs = build_ct_definitions(
+# defs = build_definitions(
 #     [
-#         ct_table("dbo.JOBS", ["id", "job_date"], ["col_a", "col_b", "col_c"], **common),
-#         ct_table("dbo.CASES", ["case_id"], ["status", "opened_at"], **common),
+#         change_tracked_table("dbo.JOBS", ["id", "job_date"], ["col_a", "col_b", "col_c"], **common),
+#         change_tracked_table("dbo.CASES", ["case_id"], ["status", "opened_at"], **common),
 #     ],
 #     cron_schedule="0 * * * *",
 # )

@@ -4,11 +4,11 @@ import re
 
 from sling import Replication
 
-from .config import CtTable
+from .config import ChangeTrackedTable
 from .planning import LoadPlan
 
 
-def run_sling(spec: CtTable, plan: LoadPlan) -> str:
+def run_sling(spec: ChangeTrackedTable, plan: LoadPlan) -> str:
     """Run Sling and return its log output. Raises if Sling fails."""
     stream = {
         "mode": plan.mode,

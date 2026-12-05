@@ -9,12 +9,12 @@ Use it for tables that have a primary key but no reliable "modified" column. Cha
 For each table:
 
 1. Ask SQL Server for the current CT version and the oldest version it still keeps.
-2. Look up the version the previous run synced to. It's stored on the asset's latest materialization as `ct_version`, so you can see it in the Dagster UI.
+2. Look up the version the previous run synced to. It's stored on the asset's latest materialization as `change_tracking_version`, so you can see it in the Dagster UI.
 3. Decide what to load:
 
    | Situation | Load | Sling mode |
    | --- | --- | --- |
-   | First run, or run tagged `ct/full_reload=true` | Whole table | `full-refresh` |
+   | First run, or run tagged `change_tracking/full_reload=true` | Whole table | `full-refresh` |
    | Previous version still within CT retention | Changes since that version | `incremental` (merge on primary key) |
    | Previous version older than CT retention | Nothing: the run fails, asking for a full reload | — |
 
@@ -50,7 +50,7 @@ GRANT SELECT ON [dbo].[JOBS] TO [svc_sling];
 To generate these statements for every table in your config:
 
 ```bash
-python -m sling_change_tracking dba-setup ct_tables.yaml --user svc_sling
+python -m sling_change_tracking dba-setup tables.yaml --user svc_sling
 ```
 
 Schedule runs well inside the retention period. If runs stop for longer than that, the next run fails and asks for a full reload.
@@ -60,15 +60,17 @@ Schedule runs well inside the retention period. If runs stop for longer than tha
 Sling connections are environment variables named after the connection, holding a URL:
 
 ```text
-MSSQL_SOURCE=sqlserver://svc_sling:<password>@<host>:1433/<database>
+MSSQL_SOURCE=sqlserver://svc_sling:<password>@<host>:1433?database=<database>
 SNOWFLAKE_RAW=snowflake://<user>@<account>/<database>?warehouse=<wh>&role=<role>&private_key_path=<path>
 ```
+
+For SQL Server, put the database in `?database=`, not in the path. A path segment is read as an instance name, so the connection silently uses the login's default database.
 
 See Sling's connection docs for the options your authentication needs.
 
 ### 3. List the tables
 
-`ct_tables.yaml`:
+`tables.yaml`:
 
 ```yaml
 defaults:
@@ -108,23 +110,23 @@ Identifiers must be plain names (letters, digits, underscores). They're written 
 ### 4. Dagster
 
 ```python
-from sling_change_tracking import build_ct_definitions, load_ct_tables
+from sling_change_tracking import build_definitions, load_tables
 
-defs = build_ct_definitions(
-    load_ct_tables("ct_tables.yaml"),
+defs = build_definitions(
+    load_tables("tables.yaml"),
     cron_schedule="0 * * * *",
-    schedule_name="ct_tables_hourly",
+    schedule_name="change_tracking_hourly",
 )
 ```
 
-You can also build the specs in Python with `ct_table(...)`, or use `ct_sling_assets(specs)` and your own schedules and jobs. See `examples/`.
+You can also build the specs in Python with `change_tracked_table(...)`, or use `change_tracking_assets(specs)` and your own schedules and jobs. See `examples/`.
 
 Each table is a separate asset, so one failing table doesn't stop the others.
 
 ### 5. Check the SQL before the first run
 
 ```bash
-python -m sling_change_tracking preview ct_tables.yaml --table dbo.JOBS --last-version 100 --current-version 120
+python -m sling_change_tracking preview tables.yaml --table dbo.JOBS --last-version 100 --current-version 120
 ```
 
 This prints the snapshot SQL and the changes SQL exactly as Sling will run them. Run them in SSMS once to confirm the columns and permissions.
@@ -133,16 +135,16 @@ This prints the snapshot SQL and the changes SQL exactly as Sling will run them.
 
 | Task | How |
 | --- | --- |
-| See the synced version | Asset materialization metadata: `ct_version`, `ct_previous_version`, `ct_mode`, `rows_loaded` |
-| Full reload of a table | Launch its asset with run tag `ct/full_reload=true` |
-| Target table dropped or rebuilt | Same: run with `ct/full_reload=true`. Without it, the next run only merges changes into the empty table. |
-| Retention exceeded | The run fails with a message saying so. Run with `ct/full_reload=true`. |
+| See the synced version | Asset materialization metadata: `change_tracking_version`, `change_tracking_previous_version`, `change_tracking_mode`, `rows_loaded` |
+| Full reload of a table | Launch its asset with run tag `change_tracking/full_reload=true` |
+| Target table dropped or rebuilt | Same: run with `change_tracking/full_reload=true`. Without it, the next run only merges changes into the empty table. |
+| Retention exceeded | The run fails with a message saying so. Run with `change_tracking/full_reload=true`. |
 | Add a table | Enable CT on it (`dba-setup`), add it to the YAML, deploy |
-| Stop runs overlapping a full reload | Each asset uses pool `ct_{schema}_{table}`. Set a limit, e.g. `dagster instance concurrency set ct_dbo_jobs 1`. Overlapping incremental runs are harmless without it. |
+| Stop runs overlapping a full reload | Each asset uses pool `change_tracking_{schema}_{table}`. Set a limit, e.g. `dagster instance concurrency set change_tracking_dbo_jobs 1`. Overlapping incremental runs are harmless without it. |
 
 ## Extending
 
-`SqlServerChangeTracking` holds everything specific to SQL Server: `get_versions`, `snapshot_sql` and `changes_sql`. Subclass it and pass `source=` to `build_ct_definitions` / `ct_sling_asset` to change the SQL or to fake the source. The end-to-end tests do this with SQLite.
+`SqlServerChangeTracking` holds everything specific to SQL Server: `get_versions`, `snapshot_sql` and `changes_sql`. Subclass it and pass `source=` to `build_definitions` / `change_tracking_asset` to change the SQL or to fake the source. The end-to-end tests do this with SQLite.
 
 ## Development
 
@@ -151,4 +153,16 @@ pip install -e ".[test]"
 pytest
 ```
 
-The end-to-end tests run the real Sling binary and Dagster against SQLite. Only the SQL Server-specific SQL is faked. The SQL Server SQL itself is covered by exact-text tests, but hasn't been run against a database by the test suite. Use `preview` and run it once in SSMS.
+The end-to-end tests run the real Sling binary and Dagster against SQLite. Only the SQL Server-specific SQL is faked.
+
+`tests/test_smoke_sqlserver_postgres.py` runs the whole thing with nothing faked: SQL Server with Change Tracking, replicated into Postgres. It covers snapshot, late insert, update, soft delete, a run with no changes, and a full reload. It's skipped unless `SMOKE_MSSQL_HOST` is set. CI runs it on every push and pull request with service containers (`.github/workflows/ci.yml`). To run it locally:
+
+```bash
+docker run -d --name smoke-mssql -e ACCEPT_EULA=Y -e 'MSSQL_SA_PASSWORD=Smoke_Test_Pw1!' \
+    -p 14333:1433 mcr.microsoft.com/mssql/server:2022-latest
+docker run -d --name smoke-pg -e POSTGRES_PASSWORD=smoke -p 15432:5432 postgres:16-alpine
+
+pip install -e ".[test,smoke]"
+SMOKE_MSSQL_HOST=localhost SMOKE_MSSQL_PORT=14333 SMOKE_PG_PORT=15432 \
+    pytest tests/test_smoke_sqlserver_postgres.py -v
+```

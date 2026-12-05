@@ -22,7 +22,7 @@ def _check_identifier(value: str, what: str) -> str:
 
 
 @dataclass(frozen=True)
-class CtTable:
+class ChangeTrackedTable:
     """One SQL Server table with Change Tracking enabled, and where it lands in the target.
 
     Required:
@@ -83,10 +83,10 @@ class CtTable:
     @property
     def pool(self) -> str:
         """Dagster concurrency pool, one per table."""
-        return f"ct_{self.schema_name}_{self.table_name}".lower()
+        return f"change_tracking_{self.schema_name}_{self.table_name}".lower()
 
 
-def ct_table(
+def change_tracked_table(
     table: str,
     primary_key: Sequence[str],
     columns: Sequence[str],
@@ -101,8 +101,8 @@ def ct_table(
     sling_env: Mapping[str, str] | None = None,
     target_options: Mapping[str, Any] | None = None,
     description: str | None = None,
-) -> CtTable:
-    """Build a CtTable, deriving the target object and asset key from naming defaults.
+) -> ChangeTrackedTable:
+    """Build a ChangeTrackedTable, deriving the target object and asset key from naming defaults.
 
     Defaults, when not given explicitly:
         target_object = "{target_schema}.{schema}__{table}"        (lowercase)
@@ -120,7 +120,7 @@ def ct_table(
     elif not isinstance(asset_key, dg.AssetKey):
         asset_key = dg.AssetKey(list(asset_key))
 
-    return CtTable(
+    return ChangeTrackedTable(
         table=table,
         primary_key=tuple(primary_key),
         columns=tuple(columns),
@@ -135,7 +135,7 @@ def ct_table(
     )
 
 
-def load_ct_tables(path: str | Path) -> list[CtTable]:
+def load_tables(path: str | Path) -> list[ChangeTrackedTable]:
     """Load table specs from a YAML file.
 
     Format:
@@ -167,7 +167,7 @@ def load_ct_tables(path: str | Path) -> list[CtTable]:
         settings = {**defaults, **entry}
         try:
             specs.append(
-                ct_table(
+                change_tracked_table(
                     settings.pop("table"),
                     settings.pop("primary_key"),
                     settings.pop("columns"),

@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Unit tests
+        run: uv run --python 3.12 --extra test pytest -v
+
+  smoke:
+    name: smoke (SQL Server -> Postgres)
+    runs-on: ubuntu-latest
+    services:
+      mssql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: Smoke_Test_Pw1!
+        ports:
+          - 1433:1433
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: smoke
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SMOKE_MSSQL_HOST: localhost
+      SMOKE_MSSQL_PORT: "1433"
+      SMOKE_PG_HOST: localhost
+      SMOKE_PG_PORT: "5432"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Smoke test
+        # The test waits for SQL Server to accept logins before starting.
+        run: uv run --python 3.12 --extra test --extra smoke pytest tests/test_smoke_sqlserver_postgres.py -v
