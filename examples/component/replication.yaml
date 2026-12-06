@@ -1,0 +1,33 @@
+# A normal Sling replication file. Streams with meta.change_tracking: true are loaded from
+# SQL Server Change Tracking; every other stream runs through Sling as usual.
+source: MSSQL_SOURCE
+target: SNOWFLAKE_RAW
+
+env:
+  SLING_LOADED_AT_COLUMN: true      # adds _sling_loaded_at to the target
+
+defaults:
+  object: raw_source.{stream_schema}__{stream_table}
+  meta:
+    dagster:
+      group: source
+
+streams:
+  # Change Tracking: primary_key and select are required; mode is set on each run.
+  dbo.JOBS:
+    primary_key: [id, job_date]
+    select: [id, job_date, col_a, col_b, col_c]
+    meta:
+      change_tracking: true
+
+  dbo.CASES:
+    primary_key: [case_id]
+    select: [case_id, status, opened_at]
+    meta:
+      change_tracking: true
+      dagster:
+        asset_key: snowflake.source.dbo.cases   # dot-separated, as in dagster-sling
+
+  # A plain Sling stream: small lookup table, copied in full each run.
+  dbo.STATUS_CODES:
+    mode: full-refresh

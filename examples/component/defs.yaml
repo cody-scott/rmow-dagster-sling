@@ -1,0 +1,27 @@
+# Drop-in replacement for dagster_sling.SlingReplicationCollectionComponent.
+# Same attributes; only `type` differs. Put this folder under your project's defs/ folder.
+type: sling_change_tracking.ChangeTrackingComponent
+
+attributes:
+  connections:
+    MSSQL_SOURCE:
+      type: sqlserver
+      host: <sql-host>
+      port: 1433
+      database: <database>          # always set; without it Sling connects to the login's default database
+      user: svc_sling
+      password: "{{ env.MSSQL_SOURCE_PASSWORD }}"
+    SNOWFLAKE_RAW:
+      type: snowflake
+      account: <org-account>
+      user: loader
+      database: RAW
+      warehouse: LOADING
+      role: LOADER
+      private_key_path: "{{ env.SNOWFLAKE_PRIVATE_KEY_PATH }}"
+
+  replications:
+    - path: replication.yaml
+      include_metadata: [row_count]
+      # op: {tags: {...}, backfill_policy: ...}   applied to every stream's op
+      # translation: {...}                         as in dagster-sling

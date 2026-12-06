@@ -1,7 +1,14 @@
 # Configuration
 
-There are two ways to describe tables: a YAML file, or Python. Both produce the same `ChangeTrackedTable` specs, and both pass them to `build_definitions`.
+There are three ways to describe tables:
 
+- a [Dagster component](#dagster-component), `ChangeTrackingComponent`, a drop-in replacement for dagster-sling's `SlingReplicationCollectionComponent`;
+- a `tables.yaml` file ([YAML](#yaml));
+- [Python](#python).
+
+The last two produce `ChangeTrackedTable` specs and pass them to `build_definitions`.
+
+- [Dagster component](#dagster-component)
 - [YAML](#yaml)
 - [Python](#python)
 - [Settings reference](#settings-reference)
@@ -9,6 +16,87 @@ There are two ways to describe tables: a YAML file, or Python. Both produce the 
 - [Connections](#connections)
 - [Sling options per table](#sling-options-per-table)
 - [Validation](#validation)
+
+## Dagster component
+
+`ChangeTrackingComponent` takes the same `defs.yaml` and `replication.yaml` as `dagster_sling.SlingReplicationCollectionComponent`. To switch between the two, change only `type:`. A full example is in [`examples/component/`](../examples/component/).
+
+```yaml
+# defs/dispatch/defs.yaml (identical to dagster-sling's except `type`)
+type: sling_change_tracking.ChangeTrackingComponent
+attributes:
+  connections:
+    MSSQL_DISPATCH:
+      type: sqlserver
+      host: sql01
+      database: Dispatch
+      user: svc_sling
+      password: "{{ env.MSSQL_PASSWORD }}"
+    SNOWFLAKE_RAW: {type: snowflake, account: myorg-myaccount, user: loader, database: RAW, warehouse: LOADING, role: LOADER}
+  replications:
+    - path: replication.yaml
+      include_metadata: [row_count]   # row_count and column_metadata, as in dagster-sling
+      # op: {name: ..., tags: {...}, backfill_policy: ..., pool: ...}
+      # translation: {...}
+```
+
+```yaml
+# defs/dispatch/replication.yaml (a normal Sling replication file)
+source: MSSQL_DISPATCH
+target: SNOWFLAKE_RAW
+defaults:
+  object: raw_dispatch.{stream_schema}__{stream_table}
+  meta:
+    dagster: {group: dispatch}
+streams:
+  dbo.JOBS:                          # Change Tracking
+    primary_key: [id, job_date]
+    select: [id, job_date, customer_id, status, amount]
+    meta: {change_tracking: true}
+  dbo.STATUS_CODES:                  # plain Sling stream
+    mode: full-refresh
+```
+
+### `meta.change_tracking`
+
+A stream is loaded from Change Tracking when `meta.change_tracking` is `true` on the stream, or in the replication's `defaults.meta`. A stream's own value wins, so `defaults.meta.change_tracking: true` with `meta: {change_tracking: false}` on one stream leaves that stream plain.
+
+| Stream setting | Change Tracking stream | Plain stream |
+| --- | --- | --- |
+| `primary_key` | Required (list or string). The merge key. | As in Sling |
+| `select` | Required for now: the columns to replicate. The primary key is added if missing. | As in Sling |
+| `object` | The target table | As in Sling |
+| `mode`, `sql`, `update_key` | Ignored: each run sets its own mode and SQL | As in Sling |
+| stream name | A single table; wildcards such as `dbo.*` are rejected | Wildcards work as in dagster-sling |
+
+Everything else (`meta.dagster` asset keys, groups, descriptions, `translation`, `env`) works as in dagster-sling. The definitions fail to load, and the error names the stream, when a Change Tracking stream has no `primary_key` or `select`, or uses a wildcard.
+
+### One op per stream
+
+Unlike dagster-sling, which runs a whole replication as one op, every stream is its own op and asset, Change Tracking or not. Streams run in parallel, and one failing doesn't stop the others. Op names are `{op.name or replication file stem}__{stream}`, lowercased, with anything other than letters, digits and `_` replaced by `_`: `dbo.JOBS` in `replication.yaml` becomes `replication__dbo_jobs`. Asset keys are the same as dagster-sling gives for the same files.
+
+### Schedules
+
+Like dagster-sling's component, `ChangeTrackingComponent` has no schedule. Add one in a defs file next to the component's folder, not inside it: Dagster loads a folder with a `defs.yaml` as that component only, and ignores other Python files in it.
+
+```python
+# defs/dispatch_schedules.py (beside defs/dispatch/)
+import dagster as dg
+
+dispatch_hourly = dg.ScheduleDefinition(
+    name="dispatch_hourly",
+    target=dg.AssetSelection.groups("dispatch"),
+    cron_schedule="0 * * * *",
+)
+```
+
+### Command line
+
+`preview` and `dba-setup` read a component `defs.yaml` as well as a `tables.yaml`; they use its Change Tracking streams:
+
+```bash
+python -m sling_change_tracking dba-setup defs/dispatch/defs.yaml --user svc_sling
+```
 
 ## YAML
 

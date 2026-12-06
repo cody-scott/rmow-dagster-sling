@@ -492,3 +492,66 @@ def test_data_types_round_trip(smoke):
         "select id, amount::text, label, flag::text, happened_at::text, day::text, note, change_op "
         "from landing.dbo__types"
     ) == [(9000000000, "-0.0001", "Zoë ✓ 日本", "false", "2026-12-05 13:45:01.123", "2026-02-28", None, "U")]
+
+
+# ---------------------------------------------------------------- Dagster Component
+
+
+def test_component_drop_in_with_change_tracking_and_plain_streams(smoke, monkeypatch, tmp_path):
+    """The component, from a defs.yaml + replication.yaml, with connections only in defs.yaml."""
+    import yaml
+    from dagster.components.testing import create_defs_folder_sandbox
+
+    monkeypatch.delenv("SMOKE_MSSQL")
+    monkeypatch.delenv("SMOKE_PG")
+    mssql("create table dbo.JOBS (id int not null primary key, col_a varchar(20))")
+    mssql("alter table dbo.JOBS enable change_tracking")
+    mssql("insert dbo.JOBS values (1, 'a'), (2, 'b')")
+    mssql("create table dbo.STATUS_CODES (code varchar(5) not null primary key, label varchar(20))")
+    mssql("insert dbo.STATUS_CODES values ('O', 'open')")
+
+    defs_yaml = {
+        "type": "sling_change_tracking.ChangeTrackingComponent",
+        "attributes": {
+            "connections": {
+                "INLINE_MSSQL": {
+                    "type": "sqlserver", "host": MSSQL_HOST, "port": MSSQL_PORT, "database": DATABASE,
+                    "user": "sa", "password": MSSQL_PASSWORD, "encrypt": "disable",
+                },
+                "INLINE_PG": {
+                    "type": "postgres", "host": PG_HOST, "port": PG_PORT, "database": "postgres",
+                    "user": "postgres", "password": PG_PASSWORD, "sslmode": "disable",
+                },
+            },
+            "replications": [{"path": "replication.yaml", "include_metadata": ["row_count"]}],
+        },
+    }
+    replication = {
+        "source": "INLINE_MSSQL",
+        "target": "INLINE_PG",
+        "streams": {
+            "dbo.JOBS": {
+                "object": "landing.dbo__jobs", "primary_key": ["id"], "select": ["id", "col_a"],
+                "meta": {"change_tracking": True},
+            },
+            "dbo.STATUS_CODES": {"object": "landing.dbo__status_codes", "mode": "full-refresh"},
+        },
+    }
+    with create_defs_folder_sandbox() as sandbox:
+        path = sandbox.defs_folder_path / "dispatch"
+        path.mkdir()
+        (path / "defs.yaml").write_text(yaml.safe_dump(defs_yaml))
+        (path / "replication.yaml").write_text(yaml.safe_dump(replication))
+        with sandbox.load_component_and_build_defs(defs_path=path) as (_, defs):
+            job = defs.resolve_implicit_global_asset_job_def()
+            assert job.execute_in_process(instance=smoke.instance).success
+            mssql("update dbo.JOBS set col_a = 'b2' where id = 2; delete dbo.JOBS where id = 1")
+            assert job.execute_in_process(instance=smoke.instance).success
+
+    md = smoke.instance.get_latest_materialization_event(
+        dg.AssetKey(["target", "landing", "dbo__jobs"])
+    ).asset_materialization.metadata
+    assert md["change_tracking_mode"].text == "incremental"
+    assert md["dagster/row_count"].value == 2
+    assert pg("select id, col_a, change_op from landing.dbo__jobs order by id") == [(1, None, "D"), (2, "b2", "U")]
+    assert pg("select code, label from landing.dbo__status_codes") == [("O", "open")]
