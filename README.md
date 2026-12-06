@@ -1,6 +1,6 @@
 # sling-change-tracking
 
-Replicate SQL Server **Change Tracking** tables to Snowflake (or any other [Sling](https://slingdata.io) target) as [Dagster](https://dagster.io) assets, one asset per table.
+Replicate SQL Server **Change Tracking** tables to Snowflake (or any other [Sling](https://slingdata.io) target) as [Dagster](https://dagster.io) assets, one asset per table, through a drop-in replacement for dagster-sling's component.
 
 Use it for tables that have a primary key but no reliable "last modified" column. Change Tracking records every insert, update and delete, so rows that arrive late are picked up on the next run, even a year late with an old business date. Deletes come through too.
 
@@ -12,10 +12,10 @@ flowchart LR
         jobs -.- ct
     end
     subgraph dagster["Dagster"]
-        sched(["Schedule, e.g. hourly"]) --> asset["Asset per table<br/>snowflake/dispatch/dbo/jobs<br/><i>last synced version kept in metadata</i>"]
+        sched(["Schedule, e.g. hourly"]) --> asset["Asset + op per stream<br/>from replication.yaml<br/><i>last synced version kept in metadata</i>"]
     end
     subgraph snowflake["Snowflake"]
-        raw[("raw_dispatch.dbo__jobs<br/>+ change_op, change_version,<br/>_sling_loaded_at")]
+        raw[("raw_dispatch.dbo__jobs<br/>+ change_op, change_version")]
         dbt["dbt models<br/>filter out deletes"]
         raw --> dbt
     end
@@ -26,6 +26,8 @@ flowchart LR
 
 ## Quickstart
 
+`ChangeTrackingComponent` is a drop-in replacement for dagster-sling's `SlingReplicationCollectionComponent`. It reads the same `defs.yaml` and `replication.yaml`, and you mark the Change Tracking streams with `meta`.
+
 **1. Turn on Change Tracking** (a DBA runs this once):
 
 ```sql
@@ -35,51 +37,25 @@ GRANT VIEW CHANGE TRACKING ON [dbo].[JOBS] TO [svc_sling];
 GRANT SELECT ON [dbo].[JOBS] TO [svc_sling];
 ```
 
-**2. Set the connections** as environment variables:
-
-```bash
-export MSSQL_DISPATCH='sqlserver://svc_sling:<password>@sql01:1433?database=Dispatch'
-export SNOWFLAKE_RAW='snowflake://loader@myorg-myaccount/RAW?warehouse=LOADING&role=LOADER&private_key_path=/secrets/loader.p8'
-```
-
-**3. List the tables** in `tables.yaml`:
-
-```yaml
-defaults:
-  source_conn: MSSQL_DISPATCH
-  target_conn: SNOWFLAKE_RAW
-  target_schema: raw_dispatch
-  asset_key_prefix: [snowflake, dispatch]
-
-tables:
-  - table: dbo.JOBS
-    primary_key: [id, job_date]
-    columns: [customer_id, status, amount]
-```
-
-**4. Build the Dagster definitions**:
-
-```python
-# definitions.py
-from sling_change_tracking import build_definitions, load_tables
-
-defs = build_definitions(load_tables("tables.yaml"), cron_schedule="0 * * * *")
-```
-
-**5. Run it**: `dagster dev -f definitions.py`, then materialize `snowflake/dispatch/dbo/jobs`. The first run copies the whole table. Every run after that merges only what changed.
-
-## As a Dagster component
-
-If you already use dagster-sling's `SlingReplicationCollectionComponent`, change its `type:` and mark the Change Tracking streams in `replication.yaml`. Nothing else changes:
+**2. Add the component** to your Dagster project's `defs/` folder. If you already use dagster-sling's component, change only its `type:`:
 
 ```yaml
 # defs/dispatch/defs.yaml
 type: sling_change_tracking.ChangeTrackingComponent   # was dagster_sling.SlingReplicationCollectionComponent
 attributes:
-  connections: {...}                                  # as before
+  connections:
+    MSSQL_DISPATCH:
+      type: sqlserver
+      host: sql01
+      database: Dispatch
+      user: svc_sling
+      password: "{{ env.MSSQL_PASSWORD }}"
+    SNOWFLAKE_RAW: {type: snowflake, account: myorg-myaccount, user: loader, database: RAW, warehouse: LOADING, role: LOADER}
   replications:
     - path: replication.yaml
 ```
+
+**3. Mark the Change Tracking streams** in the replication file:
 
 ```yaml
 # defs/dispatch/replication.yaml
@@ -96,7 +72,9 @@ streams:
     mode: full-refresh                                # a plain Sling stream
 ```
 
-Every stream becomes its own op and asset, so streams run in parallel. See [Configuration](docs/configuration.md#dagster-component) and [`examples/component/`](examples/component/).
+**4. Run it**: `dg dev` (or `dagster dev`), then materialize the `dbo.JOBS` asset. The first run copies the whole table. Every run after that merges only what changed.
+
+Every stream becomes its own op and asset, so streams run in parallel and one failing doesn't stop the others. The component has no schedule, the same as dagster-sling's. Add one beside it (see [Configuration](docs/configuration.md#schedules)). A full example is in [`examples/component/`](examples/component/).
 
 ## Documentation
 
@@ -104,11 +82,11 @@ Every stream becomes its own op and asset, so streams run in parallel. See [Conf
 | --- | --- |
 | [Getting started](docs/getting-started.md) | A full walkthrough, from enabling Change Tracking to the first incremental run, with the output you should see at each step |
 | [How it works](docs/how-it-works.md) | How each run decides what to load, what lands in the target, and what each kind of source change looks like there |
-| [Configuration](docs/configuration.md) | The Dagster component, and every setting in YAML and Python, with examples |
+| [Configuration](docs/configuration.md) | The component's `defs.yaml` and `replication.yaml`, every stream setting, schedules and connections |
 | [Using the data downstream](docs/downstream.md) | Querying the raw tables, handling soft deletes, dbt sources and incremental models |
-| [Operations](docs/operations.md) | Full reloads, retention, adding tables, concurrency, monitoring, and troubleshooting by error message |
-| [Recipes](docs/recipes.md) | Several source databases, different schedules per table, a full-reload job, extra columns, other targets |
-| [API reference](docs/api.md) | Every public function and class |
+| [Operations](docs/operations.md) | Full reloads, retention, adding streams, concurrency, monitoring, and troubleshooting by error message |
+| [Recipes](docs/recipes.md) | Several source databases, different schedules per stream, a full-reload job, extra columns, other targets |
+| [API reference](docs/api.md) | The component, its extension points, and every public class and constant |
 | [Development](docs/development.md) | Running the unit and smoke tests, and CI |
 
 ## Install

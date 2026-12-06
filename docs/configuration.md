@@ -1,25 +1,19 @@
 # Configuration
 
-There are three ways to describe tables:
+`ChangeTrackingComponent` is configured the same way as `dagster_sling.SlingReplicationCollectionComponent`: a `defs.yaml` for the component, and one or more normal Sling `replication.yaml` files. To switch between the two components, change only `type:`. A full example is in [`examples/component/`](../examples/component/).
 
-- a [Dagster component](#dagster-component), `ChangeTrackingComponent`, a drop-in replacement for dagster-sling's `SlingReplicationCollectionComponent`;
-- a `tables.yaml` file ([YAML](#yaml));
-- [Python](#python).
-
-The last two produce `ChangeTrackedTable` specs and pass them to `build_definitions`.
-
-- [Dagster component](#dagster-component)
-- [YAML](#yaml)
-- [Python](#python)
-- [Settings reference](#settings-reference)
-- [Derived names](#derived-names)
+- [defs.yaml](#defsyaml)
+- [replication.yaml](#replicationyaml)
+- [Stream settings](#stream-settings)
+- [One op per stream](#one-op-per-stream)
+- [Asset keys and names](#asset-keys-and-names)
+- [Schedules](#schedules)
 - [Connections](#connections)
-- [Sling options per table](#sling-options-per-table)
+- [Sling options](#sling-options)
 - [Validation](#validation)
+- [Command line](#command-line)
 
-## Dagster component
-
-`ChangeTrackingComponent` takes the same `defs.yaml` and `replication.yaml` as `dagster_sling.SlingReplicationCollectionComponent`. To switch between the two, change only `type:`. A full example is in [`examples/component/`](../examples/component/).
+## defs.yaml
 
 ```yaml
 # defs/dispatch/defs.yaml (identical to dagster-sling's except `type`)
@@ -40,44 +34,116 @@ attributes:
       # translation: {...}
 ```
 
+| Attribute | What it does |
+| --- | --- |
+| `connections` | Sling connections by name, as in dagster-sling. They can also come from environment variables (see [Connections](#connections)). |
+| `resource` | A `SlingResource` instead of `connections`, as in dagster-sling. |
+| `replications[].path` | A Sling replication file, relative to `defs.yaml`. |
+| `replications[].op` | `name`, `tags`, `backfill_policy` and `pool`, applied to every stream's op. `name` replaces the file stem in op names. |
+| `replications[].translation` | Asset spec overrides, as in dagster-sling. |
+| `replications[].include_metadata` | `row_count` adds `dagster/row_count`, the target table's row count after the run. `column_metadata` adds the target's column schema. |
+
+No other attributes exist, and there's no schedule. Every Change Tracking setting lives in the replication file, in a stream's `meta`.
+
+## replication.yaml
+
+A normal Sling replication file. Streams with `meta.change_tracking: true` are loaded from Change Tracking, and every other stream runs through Sling exactly as dagster-sling runs it.
+
 ```yaml
-# defs/dispatch/replication.yaml (a normal Sling replication file)
+# defs/dispatch/replication.yaml
 source: MSSQL_DISPATCH
 target: SNOWFLAKE_RAW
+
+env:
+  SLING_LOADED_AT_COLUMN: true          # optional: adds a _sling_loaded_at column to every target
+
 defaults:
   object: raw_dispatch.{stream_schema}__{stream_table}
   meta:
     dagster: {group: dispatch}
+
 streams:
-  dbo.JOBS:                          # Change Tracking
+  dbo.JOBS:                             # Change Tracking
     primary_key: [id, job_date]
     select: [id, job_date, customer_id, status, amount]
     meta: {change_tracking: true}
-  dbo.STATUS_CODES:                  # plain Sling stream
+
+  dbo.CASES:
+    primary_key: case_id                # a string works for a single column
+    select: [status, opened_at, closed_at]
+    meta:
+      change_tracking: true
+      dagster:
+        description: Customer support cases.
+
+  dbo.JOB_TAGS:                         # a link table: key columns only
+    primary_key: [job_id, tag_id]
+    select: [job_id, tag_id]
+    meta: {change_tracking: true}
+
+  dbo.STATUS_CODES:                     # plain Sling stream: a small lookup table
     mode: full-refresh
 ```
 
-### `meta.change_tracking`
+To make every stream in a file Change Tracking, put the flag in `defaults` and turn it off where you need a plain stream:
 
-A stream is loaded from Change Tracking when `meta.change_tracking` is `true` on the stream, or in the replication's `defaults.meta`. A stream's own value wins, so `defaults.meta.change_tracking: true` with `meta: {change_tracking: false}` on one stream leaves that stream plain.
+```yaml
+defaults:
+  object: raw_dispatch.{stream_schema}__{stream_table}
+  meta: {change_tracking: true}
+streams:
+  dbo.JOBS:     {primary_key: [id, job_date], select: [customer_id, status]}
+  dbo.CASES:    {primary_key: [case_id], select: [status]}
+  dbo.STATUS_CODES:
+    mode: full-refresh
+    meta: {change_tracking: false}      # a stream's own value wins
+```
+
+## Stream settings
 
 | Stream setting | Change Tracking stream | Plain stream |
 | --- | --- | --- |
-| `primary_key` | Required (list or string). The merge key. | As in Sling |
-| `select` | Required for now: the columns to replicate. The primary key is added if missing. | As in Sling |
+| `meta.change_tracking` | `true`, on the stream or in `defaults.meta` | Missing or `false` |
+| `primary_key` | Required (list or string). Sling merges on it, so it must match the real key in SQL Server. | As in Sling |
+| `select` | Required: the columns to replicate. The primary key is added if it's missing. | As in Sling |
 | `object` | The target table | As in Sling |
+| `target_options`, `source_options` | Passed to Sling | As in Sling |
 | `mode`, `sql`, `update_key` | Ignored: each run sets its own mode and SQL | As in Sling |
-| stream name | A single table; wildcards such as `dbo.*` are rejected | Wildcards work as in dagster-sling |
+| stream name | One table, `schema.table`. Wildcards such as `dbo.*` are rejected. | Wildcards work as in dagster-sling |
 
-Everything else (`meta.dagster` asset keys, groups, descriptions, `translation`, `env`) works as in dagster-sling. The definitions fail to load, and the error names the stream, when a Change Tracking stream has no `primary_key` or `select`, or uses a wildcard.
+Everything else (`meta.dagster` asset keys, groups, descriptions and deps, `translation`, the replication's `env`) works as in dagster-sling.
 
-### One op per stream
+### Why `select` lists the columns
 
-Unlike dagster-sling, which runs a whole replication as one op, every stream is its own op and asset, Change Tracking or not. Streams run in parallel, and one failing doesn't stop the others. Op names are `{op.name or replication file stem}__{stream}`, lowercased, with anything other than letters, digits and `_` replaced by `_`: `dbo.JOBS` in `replication.yaml` becomes `replication__dbo_jobs`. Asset keys are the same as dagster-sling gives for the same files.
+For now, a Change Tracking stream copies only the columns in `select`. That means:
 
-### Schedules
+- **New source columns don't appear in the warehouse unannounced.** Someone has to add them to `select`.
+- **Sensitive columns stay behind.** Leave out `ssn` or `notes`, and they're never read.
+- **A renamed or dropped source column fails the run loudly.** Nothing goes silently null. The version isn't advanced, so after you fix `select`, no changes are lost.
 
-Like dagster-sling's component, `ChangeTrackingComponent` has no schedule. Add one in a defs file next to the component's folder, not inside it: Dagster loads a folder with a `defs.yaml` as that component only, and ignores other Python files in it.
+## One op per stream
+
+dagster-sling runs a whole replication as one op. This component makes every stream its own op and asset, Change Tracking or not. Streams run in parallel, and one failing doesn't stop the others.
+
+Op names are `{op.name or replication file stem}__{stream}`, lowercased, with anything other than letters, digits and `_` replaced by `_`. For example, `dbo.JOBS` in `replication.yaml` becomes `replication__dbo_jobs`.
+
+Change Tracking ops also get a [concurrency pool](https://docs.dagster.io/guides/operate/managing-concurrency) per table, `change_tracking_{schema}_{table}` (for example `change_tracking_dbo_jobs`), unless `op.pool` sets one. See [Operations](operations.md#concurrency).
+
+## Asset keys and names
+
+Asset keys, groups and descriptions are exactly what dagster-sling gives for the same files. Swapping the component's `type:` doesn't change them, so materialization history and downstream lineage carry over. In short:
+
+- With no overrides, the key comes from the stream's `object` if the stream sets one, otherwise from the stream name, prefixed with `target`. For example, `dbo.JOBS` gives `target/dbo/jobs`.
+- `meta.dagster.asset_key` on a stream sets the key, dot-separated: `asset_key: snowflake.dispatch.dbo.jobs`.
+- `translation` in `defs.yaml` can rewrite keys for the whole replication. See dagster-sling's docs.
+
+The target table name is Sling's `object`. A common pattern is `defaults: {object: raw_dispatch.{stream_schema}__{stream_table}}`. The double underscore keeps `dbo.JOBS` and `sales.JOBS` apart in one target schema.
+
+**Matching dbt:** if dbt reads these tables as sources, set each source's `meta.dagster.asset_key` to the same key. Dagster then draws the lineage from the replication asset to your dbt models. See [Using the data downstream](downstream.md#dbt-sources).
+
+## Schedules
+
+Like dagster-sling's component, `ChangeTrackingComponent` has no schedule. Add one in a defs file next to the component's folder, not inside it. Dagster loads a folder with a `defs.yaml` as that component only, and it ignores the other Python files in that folder.
 
 ```python
 # defs/dispatch_schedules.py (beside defs/dispatch/)
@@ -90,154 +156,35 @@ dispatch_hourly = dg.ScheduleDefinition(
 )
 ```
 
-### Command line
-
-`preview` and `dba-setup` read a component `defs.yaml` as well as a `tables.yaml`; they use its Change Tracking streams:
-
-```bash
-python -m sling_change_tracking dba-setup defs/dispatch/defs.yaml --user svc_sling
-```
-
-## YAML
-
-```yaml
-# tables.yaml
-defaults:                                 # applied to every table; any table can override any of them
-  source_conn: MSSQL_DISPATCH
-  target_conn: SNOWFLAKE_RAW
-  target_schema: raw_dispatch
-  asset_key_prefix: [snowflake, dispatch]
-  group_name: dispatch
-
-tables:
-  - table: dbo.JOBS
-    primary_key: [id, job_date]
-    columns: [customer_id, status, amount]
-
-  - table: dbo.CASES
-    primary_key: [case_id]
-    columns: [status, opened_at, closed_at]
-    description: Customer support cases.
-
-  - table: dbo.JOB_TAGS                   # a link table: key columns only
-    primary_key: [job_id, tag_id]
-    columns: []
-
-  - table: sales.ORDERS                   # override the derived names
-    primary_key: [order_id]
-    columns: [customer_id, total]
-    target_object: raw_dispatch.orders
-    asset_key: [snowflake, dispatch, orders]
-    group_name: sales
-```
-
-```python
-from sling_change_tracking import build_definitions, load_tables
-
-defs = build_definitions(load_tables("tables.yaml"), cron_schedule="0 * * * *")
-```
-
-Each table's settings are `defaults` merged with that table's entry, and the table's own values win. `load_tables` checks every entry when it loads. A bad entry is reported by name:
-
-```text
-ValueError: tables.yaml: bad entry 'dbo.CASES': Invalid column 'opened at': use letters, digits and underscores only.
-```
-
-## Python
-
-Use `change_tracked_table` when you'd rather keep everything in code, or generate the list:
-
-```python
-from sling_change_tracking import build_definitions, change_tracked_table
-
-common = dict(
-    source_conn="MSSQL_DISPATCH",
-    target_conn="SNOWFLAKE_RAW",
-    target_schema="raw_dispatch",
-    asset_key_prefix=["snowflake", "dispatch"],
-    group_name="dispatch",
-)
-
-specs = [
-    change_tracked_table("dbo.JOBS", ["id", "job_date"], ["customer_id", "status", "amount"], **common),
-    change_tracked_table("dbo.CASES", ["case_id"], ["status", "opened_at", "closed_at"], **common),
-    change_tracked_table("dbo.JOB_TAGS", ["job_id", "tag_id"], [], **common),
-]
-
-defs = build_definitions(specs, cron_schedule="0 * * * *")
-```
-
-Generating specs from a dictionary:
-
-```python
-TABLES = {
-    "dbo.JOBS": (["id", "job_date"], ["customer_id", "status", "amount"]),
-    "dbo.CASES": (["case_id"], ["status", "opened_at", "closed_at"]),
-}
-
-specs = [change_tracked_table(table, pk, cols, **common) for table, (pk, cols) in TABLES.items()]
-```
-
-You can also build a `ChangeTrackedTable` directly. Then you have to give every name explicitly, because nothing is derived:
-
-```python
-import dagster as dg
-from sling_change_tracking import ChangeTrackedTable
-
-spec = ChangeTrackedTable(
-    table="dbo.JOBS",
-    primary_key=["id", "job_date"],
-    columns=["customer_id", "status"],
-    source_conn="MSSQL_DISPATCH",
-    target_conn="SNOWFLAKE_RAW",
-    target_object="raw_dispatch.jobs",
-    asset_key=dg.AssetKey(["snowflake", "dispatch", "jobs"]),
-)
-```
-
-## Settings reference
-
-| Setting | Required | Default | Description |
-| --- | --- | --- | --- |
-| `table` | yes | | Source table as `schema.table`, e.g. `dbo.JOBS`. |
-| `primary_key` | yes | | The table's primary key columns. Sling merges on these, so they must match the real key in SQL Server. |
-| `columns` | yes | | Non-key columns to copy. `[]` is allowed. Must not repeat key columns. |
-| `source_conn` | yes | | Sling connection name for SQL Server. |
-| `target_conn` | yes | | Sling connection name for the target. |
-| `target_schema` | one of these two | | Target schema. The table name is derived (see below). |
-| `target_object` | one of these two | derived | Full target table as `schema.table`. Wins over `target_schema`. |
-| `asset_key_prefix` | no | `[]` | Prefix for the derived asset key. |
-| `asset_key` | no | derived | Full asset key, as a list. Wins over `asset_key_prefix`. |
-| `group_name` | no | none | Dagster asset group. |
-| `description` | no | generated | Asset description shown in the UI. |
-| `sling_env` | no | `{SLING_LOADED_AT_COLUMN: "true"}` | Sling environment settings for this table's runs. Replaces the default; it isn't merged with it. |
-| `target_options` | no | `{}` | Sling `target_options` for this table's stream. |
-
-### Why `columns` must be listed
-
-Listing columns explicitly means:
-
-- **New source columns don't appear in the warehouse unannounced.** Someone has to add them to the config.
-- **Sensitive columns stay behind.** Leave out `ssn` or `notes`, and they're never read.
-- **A renamed or dropped source column fails the run loudly.** Nothing goes silently null. The version isn't advanced, so after you fix the config, no changes are lost.
-
-## Derived names
-
-When you don't set them, the names are derived like this:
-
-| Name | Rule | `dbo.JOBS`, `target_schema: raw_dispatch`, prefix `[snowflake, dispatch]` |
-| --- | --- | --- |
-| target table | `{target_schema}.{schema}__{table}`, lowercase | `raw_dispatch.dbo__jobs` |
-| asset key | `[*asset_key_prefix, schema, table]`, lowercase | `snowflake/dispatch/dbo/jobs` |
-| concurrency pool | `change_tracking_{schema}_{table}`, lowercase | `change_tracking_dbo_jobs` |
-
-The double underscore keeps `dbo.JOBS` and `sales.JOBS` apart in one target schema.
-
-**Matching dbt:** if dbt reads these tables as sources, set each source's `meta.dagster.asset_key` to the same key. Dagster then draws the lineage from the replication asset to your dbt models. See [Using the data downstream](downstream.md#dbt-sources).
+[Recipes](recipes.md#different-schedules-for-different-streams) shows different schedules for different streams.
 
 ## Connections
 
-Sling connections are environment variables. The variable name is the connection name, and its value is a URL.
+You can give connections in two ways.
+
+**In `defs.yaml`**, under `connections:`, as in dagster-sling. Use `{{ env.NAME }}` for secrets:
+
+```yaml
+connections:
+  MSSQL_DISPATCH:
+    type: sqlserver
+    host: sql01.corp.local
+    port: 1433
+    database: Dispatch                  # always set it (see below)
+    user: svc_sling
+    password: "{{ env.MSSQL_PASSWORD }}"
+    # encrypt: disable                  # e.g. for a local container
+  SNOWFLAKE_RAW:
+    type: snowflake
+    account: myorg-myaccount
+    user: loader
+    database: RAW
+    warehouse: LOADING
+    role: LOADER
+    private_key_path: "{{ env.SNOWFLAKE_PRIVATE_KEY_PATH }}"
+```
+
+**As environment variables.** Leave a connection out of `connections:`, and Sling reads an environment variable with the same name, holding a URL:
 
 ```bash
 # SQL Server: database in the query string, password URL-encoded
@@ -246,9 +193,6 @@ export MSSQL_DISPATCH='sqlserver://svc_sling:S3cret%21@sql01.corp.local:1433?dat
 # SQL Server named instance
 export MSSQL_DISPATCH='sqlserver://svc_sling:S3cret%21@sql01.corp.local/INST2?database=Dispatch'
 
-# SQL Server with encryption off (e.g. a local container)
-export MSSQL_LOCAL='sqlserver://sa:Pass%21@localhost:1433?database=Dispatch&encrypt=disable'
-
 # Snowflake with key-pair authentication
 export SNOWFLAKE_RAW='snowflake://loader@myorg-myaccount/RAW?warehouse=LOADING&role=LOADER&private_key_path=/secrets/loader.p8'
 
@@ -256,69 +200,57 @@ export SNOWFLAKE_RAW='snowflake://loader@myorg-myaccount/RAW?warehouse=LOADING&r
 export PG_RAW='postgres://loader:secret@pg01:5432/analytics?sslmode=require'
 ```
 
-In the SQL Server URL, the **path is the instance name**, not the database. `sqlserver://…:1433/Dispatch` connects to the login's default database, usually `master`. The run then fails with "Change Tracking is not enabled". Always use `?database=`.
+Either way, **always set the SQL Server database**. Without it, Sling connects to the login's default database, usually `master`, and the run fails with "Change Tracking is not enabled". In a URL, the database goes in `?database=`. The path is the *instance* name, so `sqlserver://…:1433/Dispatch` doesn't do what it looks like.
 
-For every connection option, see [Sling's connection docs](https://docs.slingdata.io/connections/database-connections).
+The Change Tracking version lookup uses the same connections as Sling, so nothing extra is needed. For every connection option, see [Sling's connection docs](https://docs.slingdata.io/connections/database-connections).
 
-In Dagster deployments, set these variables wherever your code location runs, for example the deployment's environment variables or a secrets manager that injects them.
+## Sling options
 
-## Sling options per table
-
-### `target_options`
-
-These are passed straight into the Sling stream. For example, to snake_case the column names (`CustomerId` → `customer_id`):
+Stream settings other than `mode`, `sql`, `select` and `update_key` are passed to Sling as you wrote them. For example, to snake_case the column names (`CustomerId` → `customer_id`):
 
 ```yaml
-tables:
-  - table: dbo.STAFF
+streams:
+  dbo.STAFF:
     primary_key: [StaffId]
-    columns: [FirstName, LastName]
+    select: [StaffId, FirstName, LastName]
     target_options:
       column_casing: snake
+    meta: {change_tracking: true}
 ```
 
-The primary key and the column names in the config stay as they are in SQL Server (`StaffId`). Only the target column names change.
+The primary key and the column names in `select` stay as they are in SQL Server (`StaffId`). Only the target column names change. See [Sling's target options](https://docs.slingdata.io/concepts/replication/target-options) for the full list.
 
-See [Sling's target options](https://docs.slingdata.io/concepts/replication/target-options) for the full list.
-
-### `sling_env`
-
-These are environment settings for that table's Sling run. The default adds the `_sling_loaded_at` column:
+Sling environment settings go in the replication's `env`, and they apply to every stream in the file:
 
 ```yaml
-sling_env:
-  SLING_LOADED_AT_COLUMN: "true"
-```
-
-Giving `sling_env` **replaces** the default, so include `SLING_LOADED_AT_COLUMN` if you still want the column:
-
-```yaml
-tables:
-  - table: dbo.AUDIT_LOG
-    primary_key: [audit_id]
-    columns: [action, actor]
-    sling_env: {}                         # no _sling_loaded_at column
-
-  - table: dbo.JOBS
-    primary_key: [id, job_date]
-    columns: [status]
-    sling_env:
-      SLING_LOADED_AT_COLUMN: "true"      # keep the default...
-      SLING_ALLOW_EMPTY: "true"           # ...and create the target table even if the source is empty
+env:
+  SLING_LOADED_AT_COLUMN: true          # add a _sling_loaded_at timestamp column
+  SLING_ALLOW_EMPTY: true               # create the target table even if the source is empty
 ```
 
 ## Validation
 
-Specs are checked when they're built, so mistakes show up when Dagster loads your code, not halfway through a run.
+Change Tracking streams are checked when Dagster loads the definitions, so mistakes show up before any run. Each error names the stream.
 
 | Mistake | Error |
 | --- | --- |
-| `table: JOBS` | `table must be 'schema.table', got 'JOBS'` |
-| `columns: [opened at]` | `Invalid column 'opened at': use letters, digits and underscores only.` |
-| `primary_key: []` | `dbo.JOBS: primary_key must list at least one column` |
-| `columns: [id, status]` with `primary_key: [id]` | `dbo.JOBS: columns repeat primary key columns ['id']` |
-| neither `target_schema` nor `target_object` | `dbo.JOBS: give target_object or target_schema` |
-| two tables with the same asset key | `tables.yaml: duplicate asset keys ['snowflake/dispatch/jobs']` |
-| `tables:` empty or missing | `tables.yaml: no tables listed` |
+| no `primary_key` | `stream 'dbo.JOBS': Change Tracking streams need primary_key` |
+| no `select` | `stream 'dbo.JOBS': Change Tracking streams need select, listing the columns to replicate` |
+| `dbo.*` as a Change Tracking stream | `stream 'dbo.*': Change Tracking streams can't use wildcards; list each table as its own stream` |
+| stream name `JOBS` | `stream 'JOBS': table must be 'schema.table', got 'JOBS'` |
+| `select: [opened at]` | `stream 'dbo.JOBS': Invalid column 'opened at': use letters, digits and underscores only.` |
 
 Names must be plain identifiers: letters, digits and underscores, not starting with a digit. They're written into SQL, so anything else is rejected. A table or column whose name has spaces or other characters isn't supported. A view doesn't help, because `CHANGETABLE` only works on base tables.
+
+## Command line
+
+`preview` and `dba-setup` read the component's `defs.yaml` and use its Change Tracking streams:
+
+```bash
+python -m sling_change_tracking preview defs/dispatch/defs.yaml --table dbo.JOBS
+python -m sling_change_tracking dba-setup defs/dispatch/defs.yaml --user svc_sling
+```
+
+A `tables.yaml` from earlier versions is rejected with a pointer to this page. To move one over, make each table a stream with `meta: {change_tracking: true}`, `primary_key`, and `select` set to its `columns`. Put `target_schema` into `defaults.object`, and `source_conn` / `target_conn` into `source` / `target`.
+
+See the [API reference](api.md#command-line) for every option.

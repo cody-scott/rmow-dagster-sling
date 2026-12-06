@@ -11,20 +11,20 @@ pytest
 
 | File | What it tests | Needs |
 | --- | --- | --- |
-| `tests/test_config.py` | Specs, derived names, YAML loading, validation | Nothing |
-| `tests/test_sql_and_planning.py` | The exact SQL generated, and the snapshot/incremental/fail decision | Nothing |
-| `tests/test_end_to_end.py` | Dagster and the real Sling binary, with SQLite standing in for SQL Server | Nothing (Sling downloads itself) |
+| `tests/test_sql_and_planning.py` | The exact SQL generated, the snapshot/incremental/fail decision, and spec validation | Nothing |
+| `tests/test_component.py` | The component through Dagster and the real Sling binary, with SQLite standing in for SQL Server: drop-in parity with dagster-sling, one op per stream, load-time validation, the run lifecycle, and the command line | Nothing (Sling downloads itself) |
 | `tests/test_smoke_sqlserver_postgres.py` | Everything against a real SQL Server and Postgres, with nothing faked | Docker; skipped otherwise |
 
 ## Smoke tests
 
-The smoke tests run every path against a real SQL Server with Change Tracking and a real Postgres target, so SQL Server's own behaviour is tested rather than assumed. Each test gets a fresh database, a fresh target schema and a fresh Dagster instance.
+The smoke tests run every path against a real SQL Server with Change Tracking and a real Postgres target, so SQL Server's own behaviour is tested rather than assumed. Each test writes a `defs.yaml` and `replication.yaml` and loads `ChangeTrackingComponent` from them, as a user would. Each test gets a fresh database, a fresh target schema and a fresh Dagster instance.
 
 They cover:
 
 - **Every run path:** first-run snapshot, incremental merge, a run with no changes, the full-reload tag (including its value being case-insensitive), retention exceeded (only that table fails, and a full reload recovers), a Sling failure (the version isn't advanced and the next run retries), a table without Change Tracking, and a connection to the wrong database.
 - **What Change Tracking reports for each kind of change:** changes committed mid-run, a change committed during a snapshot, several updates to one row, insert then update, insert then delete, delete then re-insert, a primary-key update, a change to a column that isn't replicated, a dropped target table, and an empty source table.
-- **Table shapes and options:** key-only tables, an explicit `target_object`, the `_sling_loaded_at` column turned off, `column_casing: snake`, and a round trip of data types (decimal, nvarchar Unicode, bit, datetime2, date, bigint, null).
+- **Table shapes and options:** key-only tables, an explicit `object`, `column_casing: snake`, and a round trip of data types (decimal, nvarchar Unicode, bit, datetime2, date, bigint, null).
+- **The shipped component type,** with connections given inline in `defs.yaml` and a plain stream beside a Change Tracking one.
 
 ### Running them locally
 
@@ -57,7 +57,7 @@ SQL Server needs about 2 GB of memory. The tests wait up to 3 minutes for it to 
 
 ### Writing a smoke test
 
-The `smoke` fixture creates the source database and returns a harness. The `jobs` and `cases` fixtures add two ready-made tables.
+The `smoke` fixture creates the source database and returns a harness. The `jobs` and `cases` fixtures add two ready-made tables. The harness uses the connections `SMOKE_MSSQL` and `SMOKE_PG` from environment variables, so a test can repoint one.
 
 ```python
 def test_my_case(smoke, jobs):
@@ -80,11 +80,11 @@ def test_my_own_table(smoke):
 | `mssql(sql)` | Runs SQL in the source database |
 | `pg(sql)` | Runs SQL in Postgres and returns the rows |
 | `target_columns(table)` | Column names of `landing.<table>` |
-| `smoke.create_table(table, ddl, primary_key, columns, track=True, **spec_options)` | Creates a source table, enables Change Tracking, and registers its spec |
-| `smoke.run(tags=None, expect_success=True)` | Materializes every registered table. Use `expect_success=False` for a run you expect to fail, or `None` to skip the check. |
+| `smoke.create_table(table, ddl, primary_key, columns, track=True, **stream_options)` | Creates a source table, enables Change Tracking, and adds a Change Tracking stream for it (`select` is the key plus `columns`; `stream_options` such as `object` or `target_options` go into the stream) |
+| `smoke.run(tags=None, expect_success=True)` | Writes the defs files, loads the component, and materializes every stream. Use `expect_success=False` for a run you expect to fail, or `None` to skip the check. |
 | `smoke.md(table)` | The latest metadata: `mode`, `version`, `previous`, `rows`. `None` if the table never materialized. |
 | `smoke.failures(result)` | Every step failure message from a run, joined |
-| `smoke.source = …` | Swaps in a `SqlServerChangeTracking` subclass for later runs |
+| `smoke.source = …` | Swaps in a `SqlServerChangeTracking` subclass for later runs (through the component's `build_source`) |
 
 ## CI
 
