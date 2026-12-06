@@ -1,0 +1,42 @@
+# A Dagster Component: connections, tables and schedule in one file.
+# Put this folder under your project's defs/ folder, e.g. defs/dispatch_change_tracking/defs.yaml.
+# Replace the <placeholders>. Asset keys must match meta.dagster.asset_key in the dbt _sources.yml.
+type: sling_change_tracking.ChangeTrackingComponent
+
+attributes:
+  # Sling connections: `type` plus that type's properties. Secrets come from env vars.
+  connections:
+    MSSQL_SOURCE:
+      type: sqlserver
+      host: <sql-host>
+      port: 1433
+      database: <database>          # always set; without it Sling connects to the login's default database
+      user: svc_sling
+      password: "{{ env.MSSQL_SOURCE_PASSWORD }}"
+    SNOWFLAKE_RAW:
+      type: snowflake
+      account: <org-account>
+      user: loader
+      database: RAW
+      warehouse: LOADING
+      role: LOADER
+      private_key_path: "{{ env.SNOWFLAKE_PRIVATE_KEY_PATH }}"
+
+  schedule:
+    cron: "0 * * * *"               # must run well inside Change Tracking retention
+    name: <source>_change_tracking_hourly
+
+  defaults:                         # same settings as tables.yaml; any table may override
+    source_conn: MSSQL_SOURCE
+    target_conn: SNOWFLAKE_RAW
+    target_schema: raw_<source>
+    asset_key_prefix: [snowflake, <source>]
+    group_name: <source>
+
+  tables:
+    - table: dbo.JOBS
+      primary_key: [id, job_date]
+      columns: [col_a, col_b, col_c]
+
+  # Or keep the tables in a separate file, relative to this one:
+  # tables_path: tables.yaml

@@ -66,6 +66,23 @@ from sling_change_tracking import build_definitions, load_tables
 defs = build_definitions(load_tables("tables.yaml"), cron_schedule="0 * * * *")
 ```
 
+Using [Dagster Components](https://docs.dagster.io/guides/build/components)? Steps 2 to 4 can live in one `defs.yaml` instead, with the connections inline:
+
+```yaml
+# defs/dispatch_change_tracking/defs.yaml
+type: sling_change_tracking.ChangeTrackingComponent
+attributes:
+  connections:
+    MSSQL_DISPATCH: {type: sqlserver, host: sql01, database: Dispatch, user: svc_sling, password: "{{ env.MSSQL_PASSWORD }}"}
+    SNOWFLAKE_RAW: {type: snowflake, account: myorg-myaccount, user: loader, database: RAW, warehouse: LOADING, role: LOADER, private_key_path: /secrets/loader.p8}
+  schedule: {cron: "0 * * * *"}
+  defaults: {source_conn: MSSQL_DISPATCH, target_conn: SNOWFLAKE_RAW, target_schema: raw_dispatch, asset_key_prefix: [snowflake, dispatch]}
+  tables:
+    - {table: dbo.JOBS, primary_key: [id, job_date], columns: [customer_id, status, amount]}
+```
+
+See [Configuration](docs/configuration.md#dagster-component-defsyaml).
+
 **5. Run it**: `dagster dev -f definitions.py`, then materialize `snowflake/dispatch/dbo/jobs`. The first run copies the whole table. Every run after that merges only what changed.
 
 ## Documentation
@@ -74,7 +91,7 @@ defs = build_definitions(load_tables("tables.yaml"), cron_schedule="0 * * * *")
 | --- | --- |
 | [Getting started](docs/getting-started.md) | A full walkthrough, from enabling Change Tracking to the first incremental run, with the output you should see at each step |
 | [How it works](docs/how-it-works.md) | How each run decides what to load, what lands in the target, and what each kind of source change looks like there |
-| [Configuration](docs/configuration.md) | Every setting, in YAML and Python, with examples |
+| [Configuration](docs/configuration.md) | Every setting, in YAML, Python and a Dagster Component `defs.yaml`, with examples |
 | [Using the data downstream](docs/downstream.md) | Querying the raw tables, handling soft deletes, dbt sources and incremental models |
 | [Operations](docs/operations.md) | Full reloads, retention, adding tables, concurrency, monitoring, and troubleshooting by error message |
 | [Recipes](docs/recipes.md) | Several source databases, different schedules per table, a full-reload job, extra columns, other targets |

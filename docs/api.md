@@ -7,7 +7,8 @@ from sling_change_tracking import build_definitions, load_tables, change_tracked
 ```
 
 - [Building definitions](#building-definitions): `build_definitions`, `change_tracking_assets`, `change_tracking_asset`
-- [Table specs](#table-specs): `load_tables`, `change_tracked_table`, `ChangeTrackedTable`
+- [Dagster Component](#dagster-component): `ChangeTrackingComponent`, `sling_connections`
+- [Table specs](#table-specs): `load_tables`, `tables_from_config`, `change_tracked_table`, `ChangeTrackedTable`
 - [The source](#the-source): `SqlServerChangeTracking`, `ChangeTrackingVersions`
 - [Planning](#planning): `plan_load`, `LoadPlan`, `get_last_synced_version`
 - [Constants](#constants)
@@ -15,7 +16,7 @@ from sling_change_tracking import build_definitions, load_tables, change_tracked
 
 ## Building definitions
 
-### `build_definitions(specs, *, cron_schedule=None, schedule_name="change_tracking_schedule", source=None) -> dg.Definitions`
+### `build_definitions(specs, *, cron_schedule=None, schedule_name="change_tracking_schedule", execution_timezone=None, source=None, connections=None) -> dg.Definitions`
 
 Builds one asset per spec, plus an optional schedule that materializes all of them.
 
@@ -24,13 +25,15 @@ Builds one asset per spec, plus an optional schedule that materializes all of th
 | `specs` | `Sequence[ChangeTrackedTable]` | The tables. |
 | `cron_schedule` | `str \| None` | A cron string, e.g. `"0 * * * *"`. If not given, no schedule is created. |
 | `schedule_name` | `str` | The schedule's name. Must be unique within your code location. |
+| `execution_timezone` | `str \| None` | The schedule's timezone, e.g. `"America/Toronto"`. Defaults to UTC. |
 | `source` | `SqlServerChangeTracking \| None` | Overrides how versions and SQL are produced. See [Recipes](recipes.md#adding-a-constant-column-such-as-the-source-system). |
+| `connections` | `Mapping[str, Mapping[str, Any]] \| None` | Sling connections defined inline, name → properties. See [Inline connections](configuration.md#inline-connections). |
 
 ```python
 defs = build_definitions(load_tables("tables.yaml"), cron_schedule="0 * * * *", schedule_name="dispatch_hourly")
 ```
 
-### `change_tracking_assets(specs, source=None) -> list[dg.AssetsDefinition]`
+### `change_tracking_assets(specs, source=None, connections=None) -> list[dg.AssetsDefinition]`
 
 The assets, with no schedule or `Definitions`. Use it to assemble your own definitions:
 
@@ -39,7 +42,7 @@ assets = change_tracking_assets(load_tables("tables.yaml"))
 defs = dg.Definitions(assets=[*assets, my_other_asset], schedules=[...])
 ```
 
-### `change_tracking_asset(spec, source=None) -> dg.AssetsDefinition`
+### `change_tracking_asset(spec, source=None, connections=None) -> dg.AssetsDefinition`
 
 The asset for one table. Each asset has:
 
@@ -52,6 +55,37 @@ The asset for one table. Each asset has:
 | definition metadata | `change_tracking/source_table`, `change_tracking/target_object`, `change_tracking/primary_key` |
 | materialization metadata | `change_tracking_version`, `change_tracking_previous_version`, `change_tracking_mode`, `rows_loaded` |
 
+## Dagster Component
+
+### `ChangeTrackingComponent`
+
+A Dagster Component, used from a `defs.yaml` with `type: sling_change_tracking.ChangeTrackingComponent`. Its attributes are `connections`, `defaults`, `tables`, `tables_path` and `schedule`; see [Configuration](configuration.md#dagster-component-defsyaml). It builds the same assets and schedule as `build_definitions`.
+
+| Method | Description |
+| --- | --- |
+| `build_source() -> SqlServerChangeTracking` | The Change Tracking reader. Override it in a subclass to use a custom source. |
+| `build_specs(base_dir) -> list[ChangeTrackedTable]` | The table specs, with `tables_path` resolved relative to `base_dir`. |
+
+To build it in Python, for example in a test, pass the attributes as keyword arguments:
+
+```python
+component = ChangeTrackingComponent(
+    connections={"SRC": {"type": "sqlite", "instance": "/tmp/src.db"}},
+    defaults={"source_conn": "SRC", "target_conn": "TGT", "target_schema": "main"},
+    tables=[{"table": "dbo.JOBS", "primary_key": ["id"], "columns": ["col_a"]}],
+)
+defs = dg.component_defs(component=component)
+```
+
+### `sling_connections(connections)`
+
+A context manager that puts inline connections in the environment, as JSON under their names, and restores the previous environment on exit. The assets use it around each sync. Use it yourself to run Sling or `sling.Connection(...)` against the same connections outside an asset:
+
+```python
+with sling_connections({"MSSQL": {"type": "sqlserver", "host": "sql01", "database": "Dispatch", ...}}):
+    Connection("MSSQL").exec("select 1 as ok")
+```
+
 ## Table specs
 
 ### `load_tables(path) -> list[ChangeTrackedTable]`
@@ -61,6 +95,10 @@ Reads a YAML file with `defaults` and `tables` (see [Configuration](configuratio
 ```python
 specs = load_tables(Path(__file__).parent / "tables.yaml")
 ```
+
+### `tables_from_config(defaults, tables, *, where="config") -> list[ChangeTrackedTable]`
+
+What `load_tables` does once the YAML is parsed: merges each table entry over `defaults` (the entry wins), builds the specs, and rejects duplicate asset keys. `where` is used in error messages.
 
 ### `change_tracked_table(table, primary_key, columns, *, source_conn, target_conn, target_schema=None, target_object=None, asset_key_prefix=(), asset_key=None, group_name=None, sling_env=None, target_options=None, description=None) -> ChangeTrackedTable`
 
@@ -157,7 +195,7 @@ The `change_tracking_version` from the asset's latest materialization, or `None`
 
 ## Command line
 
-Neither command connects to anything; they only print SQL.
+Neither command connects to anything; they only print SQL. `CONFIG` is a `tables.yaml`, or a `defs.yaml` for `ChangeTrackingComponent` (its `connections` are ignored).
 
 ### `python -m sling_change_tracking preview CONFIG [--table T] [--last-version N] [--current-version N]`
 

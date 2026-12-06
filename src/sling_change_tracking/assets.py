@@ -1,10 +1,12 @@
 """Dagster assets: one asset per Change Tracking table."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import dagster as dg
 
 from .config import ChangeTrackedTable
+from .connections import connection_env, sling_connections
 from .planning import FULL_RELOAD_TAG, plan_load
 from .sling_runner import parse_rows_loaded, run_sling
 from .source import SqlServerChangeTracking
@@ -21,12 +23,22 @@ def get_last_synced_version(context: dg.AssetExecutionContext) -> int | None:
     return int(value.value) if value is not None else None
 
 
+Connections = Mapping[str, Mapping[str, Any]]
+
+
 def change_tracking_asset(
     spec: ChangeTrackedTable,
     source: SqlServerChangeTracking | None = None,
+    connections: Connections | None = None,
 ) -> dg.AssetsDefinition:
-    """Build one Dagster asset that replicates one Change Tracking table with Sling."""
+    """Build one Dagster asset that replicates one Change Tracking table with Sling.
+
+    `connections` defines Sling connections inline, name -> properties (see
+    sling_change_tracking.connections). Names not listed are looked up the usual Sling way.
+    """
     source = source or SqlServerChangeTracking()
+    connections = dict(connections or {})
+    connection_env(connections)  # fail at load time, not run time, on a bad connection
 
     @dg.asset(
         key=spec.asset_key,
@@ -42,6 +54,10 @@ def change_tracking_asset(
         },
     )
     def _asset(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
+        with sling_connections(connections):
+            return _sync(context)
+
+    def _sync(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
         versions = source.get_versions(spec)
         last_version = get_last_synced_version(context)
         full_reload = context.run.tags.get(FULL_RELOAD_TAG, "").lower() == "true"
@@ -71,9 +87,10 @@ def change_tracking_asset(
 def change_tracking_assets(
     specs: Sequence[ChangeTrackedTable],
     source: SqlServerChangeTracking | None = None,
+    connections: Connections | None = None,
 ) -> list[dg.AssetsDefinition]:
     """One asset per table."""
-    return [change_tracking_asset(spec, source) for spec in specs]
+    return [change_tracking_asset(spec, source, connections) for spec in specs]
 
 
 def build_definitions(
@@ -81,17 +98,24 @@ def build_definitions(
     *,
     cron_schedule: str | None = None,
     schedule_name: str = "change_tracking_schedule",
+    execution_timezone: str | None = None,
     source: SqlServerChangeTracking | None = None,
+    connections: Connections | None = None,
 ) -> dg.Definitions:
     """Assets for every table, plus an optional schedule that runs them all.
 
     Each table is its own asset and step, so one table failing (e.g. retention
     exceeded) doesn't stop the others.
     """
-    assets = change_tracking_assets(specs, source)
+    assets = change_tracking_assets(specs, source, connections)
     schedules = []
     if cron_schedule:
         schedules.append(
-            dg.ScheduleDefinition(name=schedule_name, target=assets, cron_schedule=cron_schedule)
+            dg.ScheduleDefinition(
+                name=schedule_name,
+                target=assets,
+                cron_schedule=cron_schedule,
+                execution_timezone=execution_timezone,
+            )
         )
     return dg.Definitions(assets=assets, schedules=schedules)

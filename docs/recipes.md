@@ -54,6 +54,8 @@ defs = dg.Definitions.merge(
 
 Give each `build_definitions` call its own `schedule_name`. Two schedules with the same name would clash.
 
+With the [Dagster Component](configuration.md#dagster-component-defsyaml), use one folder per database instead (`defs/dispatch_change_tracking/defs.yaml`, `defs/billing_change_tracking/defs.yaml`), each with its own connections, `schedule.name` and asset-key prefix.
+
 If both databases have a table with the same name (`dbo.JOBS`), their default asset keys and target tables still differ, because the prefix and target schema differ.
 
 ## Different schedules for different tables

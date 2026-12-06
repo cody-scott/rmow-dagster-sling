@@ -492,3 +492,41 @@ def test_data_types_round_trip(smoke):
         "select id, amount::text, label, flag::text, happened_at::text, day::text, note, change_op "
         "from landing.dbo__types"
     ) == [(9000000000, "-0.0001", "Zoë ✓ 日本", "false", "2026-12-05 13:45:01.123", "2026-02-28", None, "U")]
+
+
+# ---------------------------------------------------------------- Dagster Component
+
+
+def test_component_with_inline_connections(smoke, monkeypatch):
+    """The component, with connections only in its attributes (no connection env vars set)."""
+    from sling_change_tracking import ChangeTrackingComponent
+
+    monkeypatch.delenv("SMOKE_MSSQL")
+    monkeypatch.delenv("SMOKE_PG")
+    mssql("create table dbo.JOBS (id int not null primary key, col_a varchar(20))")
+    mssql("alter table dbo.JOBS enable change_tracking")
+    mssql("insert dbo.JOBS values (1, 'a'), (2, 'b')")
+
+    component = ChangeTrackingComponent(
+        connections={
+            "INLINE_MSSQL": {
+                "type": "sqlserver", "host": MSSQL_HOST, "port": MSSQL_PORT, "database": DATABASE,
+                "user": "sa", "password": MSSQL_PASSWORD, "encrypt": "disable",
+            },
+            "INLINE_PG": {
+                "type": "postgres", "host": PG_HOST, "port": PG_PORT, "database": "postgres",
+                "user": "postgres", "password": PG_PASSWORD, "sslmode": "disable",
+            },
+        },
+        defaults={"source_conn": "INLINE_MSSQL", "target_conn": "INLINE_PG", "target_schema": "landing"},
+        tables=[{"table": "dbo.JOBS", "primary_key": ["id"], "columns": ["col_a"]}],
+    )
+    job = dg.component_defs(component=component).resolve_implicit_global_asset_job_def()
+
+    assert job.execute_in_process(instance=smoke.instance).success
+    mssql("update dbo.JOBS set col_a = 'b2' where id = 2; delete dbo.JOBS where id = 1")
+    assert job.execute_in_process(instance=smoke.instance).success
+
+    entry = smoke.instance.get_latest_materialization_event(dg.AssetKey(["dbo", "jobs"]))
+    assert entry.asset_materialization.metadata["change_tracking_mode"].text == "incremental"
+    assert pg("select id, col_a, change_op from landing.dbo__jobs order by id") == [(1, None, "D"), (2, "b2", "U")]

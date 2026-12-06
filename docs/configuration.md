@@ -1,9 +1,10 @@
 # Configuration
 
-There are two ways to describe tables: a YAML file, or Python. Both produce the same `ChangeTrackedTable` specs, and both pass them to `build_definitions`.
+There are three ways to describe tables: a YAML file, Python, or a Dagster Component `defs.yaml`. All three produce the same `ChangeTrackedTable` specs and the same assets. The table settings are the same in all three.
 
 - [YAML](#yaml)
 - [Python](#python)
+- [Dagster Component (defs.yaml)](#dagster-component-defsyaml)
 - [Settings reference](#settings-reference)
 - [Derived names](#derived-names)
 - [Connections](#connections)
@@ -107,6 +108,87 @@ spec = ChangeTrackedTable(
 )
 ```
 
+## Dagster Component (defs.yaml)
+
+If your project uses [Dagster Components](https://docs.dagster.io/guides/build/components) (a `defs/` folder loaded by `dg.load_from_defs_folder`), put the connections, tables and schedule in one `defs.yaml`, the way `dagster_sling.SlingReplicationCollectionComponent` does. No `definitions.py` and no connection environment variables are needed.
+
+```yaml
+# defs/dispatch_change_tracking/defs.yaml
+type: sling_change_tracking.ChangeTrackingComponent
+
+attributes:
+  connections:
+    MSSQL_DISPATCH:
+      type: sqlserver
+      host: sql01.corp.local
+      port: 1433
+      database: Dispatch
+      user: svc_sling
+      password: "{{ env.MSSQL_DISPATCH_PASSWORD }}"
+    SNOWFLAKE_RAW:
+      type: snowflake
+      account: myorg-myaccount
+      user: loader
+      database: RAW
+      warehouse: LOADING
+      role: LOADER
+      private_key_path: /secrets/loader.p8
+
+  schedule:
+    cron: "0 * * * *"
+    name: dispatch_hourly
+    execution_timezone: America/Toronto   # optional
+
+  defaults:
+    source_conn: MSSQL_DISPATCH
+    target_conn: SNOWFLAKE_RAW
+    target_schema: raw_dispatch
+    asset_key_prefix: [snowflake, dispatch]
+    group_name: dispatch
+
+  tables:
+    - table: dbo.JOBS
+      primary_key: [id, job_date]
+      columns: [customer_id, status, amount]
+    - table: dbo.CASES
+      primary_key: [case_id]
+      columns: [status, opened_at]
+```
+
+A full template is in [`examples/component/defs.yaml`](../examples/component/defs.yaml).
+
+| Attribute | Description |
+| --- | --- |
+| `connections` | Sling connections, name → properties. See [Inline connections](#inline-connections). Optional: a connection a table names but this doesn't list is looked up from the environment as usual. |
+| `defaults` | Settings applied to every table, as in `tables.yaml`: `source_conn`, `target_conn`, `target_schema`, `asset_key_prefix`, `group_name`, `sling_env`, `target_options`. |
+| `tables` | The tables, with the same settings as in `tables.yaml` (see [Settings reference](#settings-reference)). |
+| `tables_path` | Optional. A `tables.yaml`, relative to `defs.yaml`. Its tables are added to `tables`, and its `defaults` sit underneath `defaults` here (the component's win). Use it to keep an existing `tables.yaml`. |
+| `schedule` | Optional. `cron`, plus `name` (default `change_tracking_schedule`; give each component its own) and `execution_timezone`. |
+
+`{{ env.NAME }}` is Dagster's template syntax and is resolved when the code location loads. Use it for passwords and anything else you don't want in the file.
+
+Typos are caught when the code location loads. Misspell `columns` as `colums` and Dagster reports `colums ... Extra inputs are not permitted` with the `defs.yaml` line number.
+
+Once the package is installed, `dg list components` shows `sling_change_tracking.ChangeTrackingComponent`.
+
+**Several source databases:** use one folder per database, each with its own `defs.yaml`, connections, schedule name and asset-key prefix.
+
+**Custom source:** to override how versions and SQL are produced (see [Recipes](recipes.md#adding-a-constant-column-such-as-the-source-system)), subclass the component, override `build_source()`, and point `type:` at your subclass:
+
+```python
+# my_project/components.py
+from sling_change_tracking import ChangeTrackingComponent
+
+
+class MyChangeTrackingComponent(ChangeTrackingComponent):
+    def build_source(self):
+        return SourceSystemChangeTracking()  # your SqlServerChangeTracking subclass
+```
+
+```yaml
+type: my_project.components.MyChangeTrackingComponent
+```
+
 ## Settings reference
 
 | Setting | Required | Default | Description |
@@ -149,7 +231,9 @@ The double underscore keeps `dbo.JOBS` and `sales.JOBS` apart in one target sche
 
 ## Connections
 
-Sling connections are environment variables. The variable name is the connection name, and its value is a URL.
+`source_conn` and `target_conn` are Sling connection names. A connection is defined either as an environment variable (below) or [inline](#inline-connections), in a component's `connections` or in `build_definitions(connections=...)`.
+
+As environment variables, the variable name is the connection name, and its value is a URL.
 
 ```bash
 # SQL Server: database in the query string, password URL-encoded
@@ -173,6 +257,43 @@ In the SQL Server URL, the **path is the instance name**, not the database. `sql
 For every connection option, see [Sling's connection docs](https://docs.slingdata.io/connections/database-connections).
 
 In Dagster deployments, set these variables wherever your code location runs, for example the deployment's environment variables or a secrets manager that injects them.
+
+### Inline connections
+
+Instead of a URL in an environment variable, give a connection's properties: `type` plus whatever Sling needs for that type. Property names are Sling's (see [its connection docs](https://docs.slingdata.io/connections/database-connections)).
+
+```yaml
+# in a component's defs.yaml
+connections:
+  MSSQL_DISPATCH:
+    type: sqlserver
+    host: sql01.corp.local
+    port: 1433
+    database: Dispatch            # a property here, so the URL path/instance mix-up can't happen
+    user: svc_sling
+    password: "{{ env.MSSQL_DISPATCH_PASSWORD }}"
+    encrypt: disable              # e.g. a local container
+  PG_RAW:
+    type: postgres
+    host: pg01
+    database: analytics
+    user: loader
+    password: "{{ env.PG_RAW_PASSWORD }}"
+    sslmode: require
+```
+
+```python
+# or in Python
+defs = build_definitions(
+    load_tables("tables.yaml"),
+    connections={
+        "MSSQL_DISPATCH": {"type": "sqlserver", "host": "sql01", "database": "Dispatch",
+                           "user": "svc_sling", "password": os.environ["MSSQL_DISPATCH_PASSWORD"]},
+    },
+)
+```
+
+While a table syncs, each inline connection is put in the environment as JSON under its name. Sling reads that the same way it reads a URL. The variables are removed when the sync finishes. An inline connection wins over an environment variable with the same name. Connections without a `type` are rejected when the code location loads.
 
 ## Sling options per table
 
