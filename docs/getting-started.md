@@ -43,7 +43,7 @@ GRANT SELECT ON [dbo].[JOBS] TO [svc_sling];
 
 The table must have a primary key. Change Tracking can't be enabled without one.
 
-Once your config lists more tables, the package can write these statements for you. See [step 4](#4-check-the-sql-before-running).
+Once your config lists more tables, the package can write these statements for you. See [step 4](#4-print-the-dba-statements).
 
 ## 3. Add the component
 
@@ -73,6 +73,7 @@ attributes:
       private_key_path: "{{ env.SNOWFLAKE_PRIVATE_KEY_PATH }}"
   replications:
     - path: replication.yaml
+      include_metadata: [row_count]      # records the target's row count after each run
 ```
 
 `replication.yaml` is a normal Sling replication file. `meta: {change_tracking: true}` marks the stream as Change Tracking:
@@ -96,44 +97,7 @@ streams:
 
 You list the columns to copy in `select`, and nothing else is copied. Here `notes` stays behind. A column added to the source later also stays behind until you add it to `select`. [Configuration](configuration.md) covers every setting, and how to give connections as environment variables instead.
 
-## 4. Check the SQL before running
-
-The `preview` command prints the SQL Sling will run. It connects to nothing.
-
-```bash
-python -m sling_change_tracking preview defs/dispatch/defs.yaml --last-version 100 --current-version 120
-```
-
-```sql
--- ===== dbo.JOBS -> raw_dispatch.dbo__JOBS
--- snapshot (first run / full reload), as of version 120
-select
-    t.[id],
-    t.[job_date],
-    t.[customer_id],
-    t.[status],
-    t.[amount],
-    cast('I' as varchar(1)) as change_op,
-    cast(120 as bigint) as change_version
-from [dbo].[JOBS] as t;
-
--- changes after version 100, up to 120
-select
-    changes.[id],
-    changes.[job_date],
-    t.[customer_id],
-    t.[status],
-    t.[amount],
-    cast(changes.SYS_CHANGE_OPERATION as varchar(1)) as change_op,
-    changes.SYS_CHANGE_VERSION                       as change_version
-from CHANGETABLE(CHANGES [dbo].[JOBS], 100) as changes
-left join [dbo].[JOBS] as t
-    on t.[id] = changes.[id]
-    and t.[job_date] = changes.[job_date]
-where changes.SYS_CHANGE_VERSION <= 120;
-```
-
-To check permissions and column names, run both queries once in SSMS as `svc_sling`. Change the version numbers first: use `SELECT CHANGE_TRACKING_CURRENT_VERSION()` for the current version, and `0` for the last version.
+## 4. Print the DBA statements
 
 The `dba-setup` command writes the step 2 statements for every Change Tracking stream:
 
@@ -142,7 +106,8 @@ python -m sling_change_tracking dba-setup defs/dispatch/defs.yaml --user svc_sli
 ```
 
 ```sql
--- Run once per database (skip if Change Tracking is already on):
+-- Run once per database (skip if Change Tracking is already on).
+-- Keep retention well above the longest outage you expect; see docs/operations.md.
 -- ALTER DATABASE [<database>] SET CHANGE_TRACKING = ON (CHANGE_RETENTION = 14 DAYS, AUTO_CLEANUP = ON);
 
 ALTER TABLE [dbo].[JOBS] ENABLE CHANGE_TRACKING;
@@ -189,7 +154,7 @@ The materialization records this metadata:
 | `change_tracking_mode` | `full-refresh` |
 | `change_tracking_version` | `120` |
 | `change_tracking_previous_version` | `-1` (none) |
-| `rows_loaded` | `3` |
+| `dagster/row_count` | `3` |
 
 And in Snowflake:
 
@@ -215,7 +180,7 @@ DELETE dbo.JOBS WHERE id = 2;
 INSERT dbo.JOBS VALUES (4, '2025-11-15', 42, 'open', 300.00, NULL);  -- a year-old job, entered late
 ```
 
-Materialize again. This time only the changes are read, then merged on the primary key:
+Materialize again. This time only the changes are read, then merged on the primary key. The SQL each run sends to SQL Server is in the run's debug logs.
 
 ```text
 dbo.JOBS: mode=incremental, last_version=120, syncing to version 123

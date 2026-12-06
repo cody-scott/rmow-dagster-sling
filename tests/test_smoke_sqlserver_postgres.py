@@ -149,12 +149,20 @@ class Smoke:
         if entry is None:
             return None
         md = entry.asset_materialization.metadata
+        previous = md["change_tracking_previous_version"].value
         return {
             "mode": md["change_tracking_mode"].text,
             "version": md[VERSION_KEY].value,
-            "previous": md["change_tracking_previous_version"].value,
-            "rows": md["rows_loaded"].value,
+            "previous": previous,
+            "rows": self.rows_since(table, previous),
         }
+
+    def rows_since(self, table, version):
+        """Target rows whose change_version is newer than `version`: what the last run loaded."""
+        target = self.streams[table]["object"]
+        if pg(f"select to_regclass('{target}')")[0][0] is None:
+            return 0
+        return pg(f"select count(*) from {target} where change_version > {version}")[0][0]
 
     @staticmethod
     def failures(result):

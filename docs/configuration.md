@@ -143,8 +143,6 @@ dagster-sling runs a whole replication as one op. This component makes every str
 
 Op names are `{op.name or replication file stem}__{stream}`, lowercased, with anything other than letters, digits and `_` replaced by `_`. For example, `dbo.JOBS` in `replication.yaml` becomes `replication__dbo_jobs`.
 
-Change Tracking ops also get a [concurrency pool](https://docs.dagster.io/guides/operate/managing-concurrency) per table, `change_tracking_{schema}_{table}` (for example `change_tracking_dbo_jobs`), unless `op.pool` sets one. See [Operations](operations.md#concurrency).
-
 ## Asset keys and names
 
 Asset keys, groups and descriptions are exactly what dagster-sling gives for the same files. Swapping the component's `type:` doesn't change them, so materialization history and downstream lineage carry over. In short:
@@ -262,13 +260,8 @@ Errors that need the table's columns, such as excluding a column that doesn't ex
 
 ## Command line
 
-`preview` and `dba-setup` read the component's `defs.yaml` and use its Change Tracking streams:
+`dba-setup` reads the component's `defs.yaml` and prints the SQL Server statements for its Change Tracking streams. See the [API reference](api.md#command-line).
 
 ```bash
-python -m sling_change_tracking preview defs/dispatch/defs.yaml --table dbo.JOBS
 python -m sling_change_tracking dba-setup defs/dispatch/defs.yaml --user svc_sling
 ```
-
-A `tables.yaml` from earlier versions is rejected with a pointer to this page. To move one over, make each table a stream with `meta: {change_tracking: true}`, `primary_key`, and `select` set to its `columns` (or leave `select` out to replicate every column). Put `target_schema` into `defaults.object`, and `source_conn` / `target_conn` into `source` / `target`.
-
-See the [API reference](api.md#command-line) for every option.
