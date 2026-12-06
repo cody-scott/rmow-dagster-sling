@@ -389,13 +389,33 @@ def test_insert_then_delete_between_runs_leaves_a_tombstone(smoke, jobs):
     assert jobs()[-1] == (4, "2026-12-04", None, None, "D")
 
 
-def test_delete_then_reinsert_between_runs_keeps_the_row(smoke, jobs):
+def test_delete_then_reinsert_between_runs_arrives_as_an_update(smoke, jobs):
     smoke.run()
     mssql("delete dbo.JOBS where id = 1; insert dbo.JOBS values (1, '2026-12-01', 'back', 99)")
     smoke.run()
-    row = jobs()[0]
-    assert row[:4] == (1, "2026-12-01", "back", 99)
-    assert row[4] != "D"
+    assert jobs()[0] == (1, "2026-12-01", "back", 99, "U")
+
+
+def test_empty_source_table_creates_the_target_on_the_first_change(smoke):
+    smoke.create_table("dbo.EMPTY", "id int not null, v int", ["id"], ["v"])
+    smoke.run()
+    assert smoke.md("dbo.EMPTY")["mode"] == "full-refresh" and smoke.md("dbo.EMPTY")["rows"] == 0
+    assert target_columns("dbo__empty") == []  # Sling creates no table for an empty stream
+
+    mssql("insert dbo.EMPTY values (1, 1)")
+    smoke.run()
+    assert smoke.md("dbo.EMPTY")["mode"] == "incremental"
+    assert pg("select id, v, change_op from landing.dbo__empty") == [(1, 1, "I")]
+
+
+def test_column_casing_target_option(smoke):
+    smoke.create_table(
+        "dbo.STAFF", "StaffId int not null, FirstName varchar(20)", ["StaffId"], ["FirstName"],
+        target_options={"column_casing": "snake"},
+    )
+    mssql("insert dbo.STAFF values (1, 'Ana')")
+    smoke.run()
+    assert target_columns("dbo__staff") == ["staff_id", "first_name", "change_op", "change_version", "_sling_loaded_at"]
 
 
 def test_primary_key_update_arrives_as_delete_of_old_key_and_insert_of_new(smoke, jobs):
@@ -453,6 +473,8 @@ def test_unlisted_columns_are_not_replicated(smoke):
     mssql("update dbo.PEOPLE set ssn = '000-00-0000' where person_id = 1")
     smoke.run()
     assert target_columns("dbo__people") == ["person_id", "name", "change_op", "change_version", "_sling_loaded_at"]
+    # the row is still reported as changed, with the listed columns as they are
+    assert pg("select person_id, name, change_op from landing.dbo__people") == [(1, "Ana", "U")]
 
 
 def test_data_types_round_trip(smoke):
