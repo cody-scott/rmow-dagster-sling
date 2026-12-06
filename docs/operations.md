@@ -113,15 +113,22 @@ The same failure appears if someone disables and re-enables Change Tracking on t
 
 ## Adding or removing a column
 
-**Adding a column:**
+What to do depends on the stream's `select` (see [Choosing columns](configuration.md#choosing-columns)).
 
-1. Add it to the stream's `select`.
-2. Deploy. Rows that change from now on get the new column filled in. Rows loaded earlier don't, because Sling adds the column to the target as null.
-3. To fill it in for every row, run a [full reload](#full-reload).
+**`select` missing, or exclusions only (`[-notes]`).** Columns are read from the table on each run, so source changes need no deploy:
 
-**Removing a column:** take it out of `select` and deploy. The target column stays, but it isn't updated any more. Drop it in the target if you don't want it.
+- *A column is added to the source.* The next run replicates it. Sling adds it to the target, and rows loaded earlier hold null in it until they change. To fill it in for every row, run a [full reload](#full-reload).
+- *A column is dropped from the source.* The target column stays and is null in new rows. Drop it in the target if you don't want it.
+- *A column is renamed.* Both of the above: the new name is added, and the old name is null from then on.
+- *You want to stop replicating a column.* Add `-name` to `select` and deploy. The target column stays, but isn't updated any more.
 
-**A source column renamed or dropped while it's still in `select`:** runs for that stream fail with an "invalid column name" error from SQL Server. Because the version isn't advanced, no changes are lost. Update `select`, deploy, and the next run catches up.
+**An explicit list (`[a, b]`).**
+
+- *Adding a column:* add it to `select` and deploy. Rows that change from now on get it filled in. Rows loaded earlier hold null until a [full reload](#full-reload).
+- *Removing a column:* take it out of `select` and deploy. The target column stays, but it isn't updated any more.
+- *A source column renamed or dropped while it's still in `select`:* runs for that stream fail with an "Invalid column name" error from SQL Server. Because the version isn't advanced, no changes are lost. Update `select`, deploy, and the next run catches up.
+
+Renaming or dropping a primary key column always fails the run, whatever `select` says. Update `primary_key` and run a full reload.
 
 ## Removing a table
 
@@ -204,6 +211,8 @@ flowchart TD
     on -- yes --> grant["DBA: GRANT VIEW<br/>CHANGE TRACKING"]
     msg -- "older than the oldest<br/>retained version" --> reload["Run a full reload"]
     msg -- "Invalid column name" --> cols["Fix select / primary_key<br/>in replication.yaml, deploy"]
+    msg -- "… not in the table.<br/>Available columns: …" --> cols
+    msg -- "no columns found" --> grant
     msg -- "SELECT permission<br/>was denied" --> sel["DBA: GRANT SELECT"]
     msg -- "Could not download<br/>sling binary" --> bin["Install Sling,<br/>set SLING_BINARY"]
     fixurl & enable & grant & cols & sel & bin --> rerun(["Re-run. Nothing is lost:<br/>the version wasn't advanced"])
@@ -241,7 +250,23 @@ See [Retention exceeded](#retention-exceeded).
 
 ### `Invalid column name 'x'` from SQL Server
 
-A column in `select` or `primary_key` doesn't exist in the source, perhaps because it was renamed. Fix the stream in `replication.yaml`. No changes are lost, because the version wasn't advanced.
+A column listed in `select` doesn't exist in the source, perhaps because it was renamed. Fix the stream in `replication.yaml`. No changes are lost, because the version wasn't advanced.
+
+### `dbo.JOBS: select excludes columns ['x'] that are not in the table. Available columns: …`
+
+The stream's `select` excludes a column the table doesn't have, perhaps because it was renamed or dropped. Names are matched case-insensitively, so it isn't a casing problem. Fix or remove the exclusion, using the column list in the message. No changes are lost.
+
+### `dbo.JOBS: primary_key columns ['x'] are not in the table. Available columns: …`
+
+A `primary_key` column doesn't exist in the source. This only shows up when the columns are read from the table; with an explicit `select` list, SQL Server reports it as "Invalid column name". Fix `primary_key`. If the key really changed, run a [full reload](#full-reload) afterwards.
+
+### `dbo.JOBS: column 'x y' has characters other than letters, digits and underscores, which isn't supported`
+
+The table has a column whose name can't be used. Leave it out with `select: ['-x y']`.
+
+### `dbo.JOBS: no columns found in INFORMATION_SCHEMA.COLUMNS`
+
+SQL Server returned no columns for the table. `INFORMATION_SCHEMA` only shows columns the login can see, so this usually means a missing `GRANT SELECT ON [dbo].[JOBS]`. It can also mean the connection points at the wrong database (see the URL check above).
 
 ### `The SELECT permission was denied on the object 'JOBS'`
 

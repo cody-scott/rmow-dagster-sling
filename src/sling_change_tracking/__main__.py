@@ -10,16 +10,28 @@ Nothing is executed; this only prints.
 """
 
 import argparse
+from dataclasses import replace
 
 from .component import load_component_tables
 from .config import ChangeTrackedTable
 from .source import SqlServerChangeTracking
 
 
+# Stands in for the columns read from the table at run time; preview doesn't connect to SQL Server.
+PLACEHOLDER_COLUMN = "__columns_read_at_run_time__"
+
+
 def _preview(specs: list[ChangeTrackedTable], last_version: int, current_version: int) -> None:
     source = SqlServerChangeTracking()
     for spec in specs:
         print(f"-- ===== {spec.table} -> {spec.target_object}")
+        if not spec.is_resolved:
+            excluding = f", except {', '.join(spec.exclude)}" if spec.exclude else ""
+            print(
+                f"-- columns: every column{excluding}, read from INFORMATION_SCHEMA at run time; "
+                f"[{PLACEHOLDER_COLUMN}] stands in for them below"
+            )
+            spec = replace(spec, columns=(PLACEHOLDER_COLUMN,), exclude=())
         print(f"-- snapshot (first run / full reload), as of version {current_version}")
         print(source.snapshot_sql(spec, current_version).strip(), end=";\n\n")
         print(f"-- changes after version {last_version}, up to {current_version}")

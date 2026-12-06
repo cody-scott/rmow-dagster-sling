@@ -103,7 +103,11 @@ class Smoke:
         self.source = SqlServerChangeTracking()
 
     def create_table(self, table, ddl, primary_key, columns, *, track=True, **stream_options):
-        """Create a source table (with Change Tracking unless track=False) and add its stream."""
+        """Create a source table (with Change Tracking unless track=False) and add its stream.
+
+        The stream lists its columns in `select` unless stream_options overrides it; select=None
+        leaves `select` out, so the columns are read from the table on each run.
+        """
         name = table.split(".")[1]
         mssql(f"create table {table} ({ddl}, constraint pk_{name} primary key ({', '.join(primary_key)}))")
         if track:
@@ -115,6 +119,8 @@ class Smoke:
             "meta": {"change_tracking": True},
             **stream_options,
         }
+        if self.streams[table]["select"] is None:
+            del self.streams[table]["select"]
 
     def run(self, tags=None, expect_success=True):
         SmokeComponent.source = self.source
@@ -502,6 +508,79 @@ def test_unlisted_columns_are_not_replicated(smoke):
     assert target_columns("dbo__people") == ["person_id", "name", "change_op", "change_version"]
     # the row is still reported as changed, with the listed columns as they are
     assert pg("select person_id, name, change_op from landing.dbo__people") == [(1, "Ana", "U")]
+
+
+# ---------------------------------------------------------------- select forms and schema drift
+
+
+def test_stream_without_select_replicates_every_column(smoke):
+    smoke.create_table(
+        "dbo.WIDE", "Id int not null, Name varchar(20), Amount int", ["id"], [], select=None,
+    )
+    mssql("insert dbo.WIDE values (1, 'a', 10)")
+    smoke.run()
+    mssql("update dbo.WIDE set Amount = 11 where Id = 1")
+    smoke.run()
+    assert smoke.md("dbo.WIDE")["mode"] == "incremental"
+    # data columns keep the source's casing; key columns keep primary_key's
+    assert target_columns("dbo__wide") == ["id", "Name", "Amount", "change_op", "change_version"]
+    assert pg('select id, "Name", "Amount", change_op from landing.dbo__wide') == [(1, "a", 11, "U")]
+
+
+def test_select_exclusion_leaves_the_column_out(smoke):
+    smoke.create_table(
+        "dbo.PEOPLE", "person_id int not null, name varchar(50), ssn varchar(11)", ["person_id"], [],
+        select=["-SSN"],
+    )
+    mssql("insert dbo.PEOPLE values (1, 'Ana', '123-45-6789')")
+    smoke.run()
+    mssql("update dbo.PEOPLE set name = 'Ana B' where person_id = 1")
+    smoke.run()
+    assert target_columns("dbo__people") == ["person_id", "name", "change_op", "change_version"]
+    assert pg("select person_id, name, change_op from landing.dbo__people") == [(1, "Ana B", "U")]
+
+
+def test_column_added_to_the_source_appears_on_the_next_incremental_run(smoke):
+    smoke.create_table("dbo.GROWING", "id int not null, v int", ["id"], [], select=None)
+    mssql("insert dbo.GROWING values (1, 10)")
+    smoke.run()
+
+    mssql("alter table dbo.GROWING add extra varchar(10)")
+    mssql("insert dbo.GROWING values (2, 20, 'new')")
+    smoke.run()
+
+    assert smoke.md("dbo.GROWING")["mode"] == "incremental"
+    assert target_columns("dbo__growing") == ["id", "v", "change_op", "change_version", "extra"]
+    assert pg("select id, v, extra, change_op from landing.dbo__growing order by id") == [
+        (1, 10, None, "I"),   # loaded before the column existed
+        (2, 20, "new", "I"),
+    ]
+
+
+def test_column_dropped_from_the_source_is_null_in_new_rows(smoke):
+    smoke.create_table("dbo.SHRINKING", "id int not null, v int, gone varchar(10)", ["id"], [], select=None)
+    mssql("insert dbo.SHRINKING values (1, 10, 'x')")
+    smoke.run()
+
+    mssql("alter table dbo.SHRINKING drop column gone")
+    mssql("insert dbo.SHRINKING values (2, 20)")
+    smoke.run()
+
+    assert smoke.md("dbo.SHRINKING")["mode"] == "incremental"
+    assert "gone" in target_columns("dbo__shrinking")  # left in the target
+    assert pg("select id, v, gone, change_op from landing.dbo__shrinking order by id") == [
+        (1, 10, "x", "I"),
+        (2, 20, None, "I"),
+    ]
+
+
+def test_bad_select_fails_the_run_listing_the_columns(smoke, cases):
+    smoke.create_table("dbo.BAD", "id int not null, v int", ["id"], [], select=["-nope"])
+    result = smoke.run(expect_success=False)
+    message = smoke.failures(result)
+    assert "excludes columns ['nope']" in message
+    assert "Available columns: id, v" in message
+    assert smoke.md("dbo.CASES")["mode"] == "full-refresh"  # the other table still loaded
 
 
 def test_data_types_round_trip(smoke):

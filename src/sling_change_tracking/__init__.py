@@ -22,8 +22,7 @@ Use it as a drop-in replacement for dagster_sling.SlingReplicationCollectionComp
     streams:
       dbo.JOBS:
         primary_key: [id]
-        select: [status, amount]
-        meta: {change_tracking: true}
+        meta: {change_tracking: true}      # every column; or select: [a, b] / [-x, -y]
 
 Every stream is its own op and asset. Streams without the flag run as plain Sling.
 """

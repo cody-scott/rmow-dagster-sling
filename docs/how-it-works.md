@@ -7,9 +7,10 @@ Each stream in the replication file is its own Dagster asset and op. Plain strea
 1. **Read the versions.** SQL Server reports two numbers:
    - `CHANGE_TRACKING_CURRENT_VERSION()`: the latest committed change in the database.
    - `CHANGE_TRACKING_MIN_VALID_VERSION(table)`: the oldest version still kept for this table.
-2. **Find where the last run stopped.** The previous run's version is stored as `change_tracking_version` in the asset's latest materialization metadata. There's no state table to manage, and you can see the value in the Dagster UI.
-3. **Decide what to load**: a snapshot, the changes since the last run, or a failure (see the flowchart below).
-4. **Run Sling**, then record the version captured in step 1 as the new `change_tracking_version`.
+2. **Work out the columns.** If the stream's `select` doesn't list them, read them from `INFORMATION_SCHEMA.COLUMNS` (see [Which columns are read](#which-columns-are-read)).
+3. **Find where the last run stopped.** The previous run's version is stored as `change_tracking_version` in the asset's latest materialization metadata. There's no state table to manage, and you can see the value in the Dagster UI.
+4. **Decide what to load**: a snapshot, the changes since the last run, or a failure (see the flowchart below).
+5. **Run Sling**, then record the version captured in step 1 as the new `change_tracking_version`.
 
 If Sling fails, nothing is recorded. The version stays where it was, and the next run retries the same changes. Merging the same change twice gives the same result, so retries are safe.
 
@@ -18,7 +19,10 @@ flowchart LR
     start(["Asset<br/>materializes"]) --> versions["Read current and<br/>oldest kept version<br/>from SQL Server"]
     versions --> enabled{"Readable?"}
     enabled -- no --> failCT[["Fail: Change Tracking<br/>not enabled, no permission,<br/>or wrong database"]]
-    enabled -- yes --> first{"First run, or<br/>full_reload tag?"}
+    enabled -- yes --> cols["Read the columns<br/>if select doesn't<br/>list them"]
+    cols --> colsok{"select<br/>matches?"}
+    colsok -- no --> failCols[["Fail: list the<br/>available columns"]]
+    colsok -- yes --> first{"First run, or<br/>full_reload tag?"}
     first -- yes --> snap["<b>Snapshot</b><br/>full-refresh"]
     first -- no --> ret{"Last synced ≥<br/>oldest kept?"}
     ret -- no --> failRet[["Fail: retention<br/>exceeded,<br/>run a full reload"]]
@@ -29,7 +33,7 @@ flowchart LR
     sling -- no --> keep(["Fail, version<br/>unchanged:<br/>next run retries"])
     classDef fail fill:#fde2e1,stroke:#c0392b,color:#222
     classDef ok fill:#e3f4e1,stroke:#2e7d32,color:#222
-    class failCT,failRet,keep fail
+    class failCT,failCols,failRet,keep fail
     class record ok
 ```
 
@@ -62,6 +66,8 @@ sequenceDiagram
     participant T as Snowflake
     D->>S: CHANGE_TRACKING_CURRENT_VERSION()<br/>CHANGE_TRACKING_MIN_VALID_VERSION(dbo.JOBS)
     S-->>D: current = 123, oldest kept = 50
+    D->>S: INFORMATION_SCHEMA.COLUMNS for dbo.JOBS<br/>(only if select doesn't list the columns)
+    S-->>D: id, job_date, customer_id, status, amount
     Note over D: last synced = 120 (latest materialization)<br/>120 ≥ 50, so load changes 121..123
     D->>L: run stream: mode incremental,<br/>primary key [id, job_date], changes SQL
     L->>S: select … from CHANGETABLE(CHANGES dbo.JOBS, 120)<br/>left join dbo.JOBS … where version ≤ 123
@@ -71,9 +77,31 @@ sequenceDiagram
     Note over D: materialization metadata:<br/>change_tracking_version = 123, rows_loaded = 3
 ```
 
+## Which columns are read
+
+When `select` lists the columns, the SQL uses exactly those, and SQL Server isn't asked for anything else.
+
+When `select` is missing, `*`, or only exclusions (`[-notes]`), each run asks SQL Server for the table's columns, right after it reads the versions:
+
+```sql
+select COLUMN_NAME from INFORMATION_SCHEMA.COLUMNS
+where TABLE_SCHEMA = 'dbo' and TABLE_NAME = 'JOBS'
+order by ORDINAL_POSITION
+```
+
+Then it:
+
+1. checks every `primary_key` column and every excluded column is in the list, matching names case-insensitively, and fails with the full list if one isn't;
+2. puts the primary key columns first, in `primary_key`'s casing;
+3. adds the rest in table order, in the table's casing, leaving out the excluded ones.
+
+The resolved list is logged at debug level, along with the SQL. It's read on every run and never stored, so a column added to or dropped from the source simply shows up, or stops showing up, in the next run's SQL. Sling adds new columns to the target. Dropped ones stay there and are null in new rows. See [Schema drift](configuration.md#schema-drift).
+
+Dagster never queries SQL Server when it loads the definitions, so a code location still loads when SQL Server is down. `python -m sling_change_tracking preview` doesn't connect either: it prints a placeholder column for streams whose columns are read at run time.
+
 ## What lands in the target
 
-The target table holds the primary key columns, the other columns in the stream's `select`, and these extra columns:
+The target table holds the primary key columns, the other replicated columns (every column, all but the excluded ones, or those listed in `select`), and these extra columns:
 
 | Column | Type | Meaning |
 | --- | --- | --- |

@@ -25,9 +25,12 @@ def plan_for_run(
 ) -> tuple[LoadPlan, int, int | None]:
     """Decide what this run loads: (plan, version syncing to, version last synced to).
 
-    Needs the source connection to be resolvable, since it asks SQL Server for versions.
+    Needs the source connection to be resolvable, since it asks SQL Server for versions (and
+    for the table's columns, when the stream's `select` doesn't list them).
     """
     versions = source.get_versions(spec)
+    spec = resolve_columns(spec, source)
+    context.log.debug(f"{spec.table}: columns {', '.join([*spec.primary_key, *spec.columns])}")
     last_version = get_last_synced_version(context)
     full_reload = context.run.tags.get(FULL_RELOAD_TAG, "").lower() == "true"
 
@@ -38,6 +41,23 @@ def plan_for_run(
     )
     context.log.debug(plan.sql)
     return plan, versions.current, last_version
+
+
+def resolve_columns(spec: ChangeTrackedTable, source: SqlServerChangeTracking) -> ChangeTrackedTable:
+    """The spec with its columns filled in, reading them from the table if `select` doesn't list them."""
+    if spec.is_resolved:
+        return spec
+    available = source.get_columns(spec)
+    if not available:
+        raise dg.Failure(
+            f"{spec.table}: no columns found in INFORMATION_SCHEMA.COLUMNS. Check the table exists, "
+            "the Sling user has SELECT on it, and the connection points at the right database "
+            "(use ?database=<name>)."
+        )
+    try:
+        return spec.resolve(available)
+    except ValueError as error:
+        raise dg.Failure(f"{error}. Fix the stream's select in replication.yaml.") from error
 
 
 def run_metadata(plan: LoadPlan, current_version: int, last_version: int | None) -> dict:

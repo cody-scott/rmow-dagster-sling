@@ -9,6 +9,8 @@ from sling_change_tracking import (
     SqlServerChangeTracking,
     plan_load,
 )
+from sling_change_tracking.assets import resolve_columns
+from sling_change_tracking.config import parse_select
 
 
 def table(name, primary_key, columns):
@@ -97,3 +99,118 @@ def test_spec_pool_is_one_per_table():
 def test_spec_rejects_bad_input(name, pk, columns, message):
     with pytest.raises(ValueError, match=message):
         table(name, pk, columns)
+
+
+# ---------------------------------------------------------------- select: parsing and resolving
+
+
+@pytest.mark.parametrize(
+    "select, expected",
+    [
+        (None, (None, [])),
+        ("*", (None, [])),
+        (["*"], (None, [])),
+        (["a", "b"], (["a", "b"], [])),
+        ("a", (["a"], [])),
+        (["-x", "-y"], (None, ["x", "y"])),
+        (["- x"], (None, ["x"])),
+    ],
+)
+def test_parse_select_forms(select, expected):
+    assert parse_select(select, "stream 'dbo.JOBS'") == expected
+
+
+@pytest.mark.parametrize(
+    "select, message",
+    [
+        (["a", "-b"], "can't mix included and excluded"),
+        (["*", "-b"], "can't mix '\\*'"),
+        (["-"], "no column name"),
+        ([1, 2], "list of column names"),
+        ({"a": 1}, "list of column names"),
+    ],
+)
+def test_parse_select_rejects_bad_forms_and_names_the_stream(select, message):
+    with pytest.raises(ValueError, match=message) as error:
+        parse_select(select, "stream 'dbo.JOBS'")
+    assert "stream 'dbo.JOBS'" in str(error.value)
+
+
+def unresolved(exclude=()):
+    return ChangeTrackedTable(
+        table="dbo.JOBS", primary_key=["id", "job_date"], columns=None, exclude=exclude,
+        source_conn="SRC", target_conn="TGT", target_object="raw.x", asset_key=dg.AssetKey("x"),
+    )
+
+
+AVAILABLE = ["ID", "Col_A", "job_date", "Col_B", "Notes"]
+
+
+def test_resolve_all_keeps_table_order_and_casing_and_puts_keys_first():
+    spec = unresolved().resolve(AVAILABLE)
+    assert spec.is_resolved
+    assert spec.primary_key == ("id", "job_date")
+    assert spec.columns == ("Col_A", "Col_B", "Notes")
+
+
+def test_resolve_exclude_matches_case_insensitively():
+    spec = unresolved(exclude=["notes", "COL_A"]).resolve(AVAILABLE)
+    assert spec.columns == ("Col_B",)
+    assert spec.exclude == ()
+
+
+def test_resolve_unknown_excluded_column_lists_the_available_columns():
+    with pytest.raises(ValueError, match="excludes columns \\['nope'\\]") as error:
+        unresolved(exclude=["nope"]).resolve(AVAILABLE)
+    assert "Available columns: ID, Col_A, job_date, Col_B, Notes" in str(error.value)
+
+
+def test_resolve_missing_key_column_lists_the_available_columns():
+    with pytest.raises(ValueError, match="primary_key columns \\['job_date'\\]") as error:
+        unresolved().resolve(["id", "col_a"])
+    assert "Available columns: id, col_a" in str(error.value)
+
+
+def test_resolve_column_with_unsupported_characters_says_how_to_leave_it_out():
+    with pytest.raises(ValueError, match="select: \\['-bad col'\\]"):
+        unresolved().resolve(["id", "job_date", "bad col"])
+    assert unresolved(exclude=["bad col"]).resolve(["id", "job_date", "bad col", "ok"]).columns == ("ok",)
+
+
+def test_excluding_a_key_column_is_rejected():
+    with pytest.raises(ValueError, match="excludes primary key columns \\['ID'\\]"):
+        unresolved(exclude=["ID"])
+
+
+def test_include_list_overlapping_the_key_is_rejected_case_insensitively():
+    with pytest.raises(ValueError, match="repeat primary key"):
+        table("dbo.JOBS", ["id"], ["ID"])
+
+
+def test_sql_needs_resolved_columns():
+    with pytest.raises(ValueError, match="columns aren't known yet"):
+        SOURCE.snapshot_sql(unresolved(), 1)
+
+
+class FakeColumns(SqlServerChangeTracking):
+    def __init__(self, columns):
+        self.columns = columns
+        self.calls = 0
+
+    def get_columns(self, spec):
+        self.calls += 1
+        return self.columns
+
+
+def test_resolve_columns_reads_the_table_only_when_select_does_not_list_them():
+    source = FakeColumns(AVAILABLE)
+    assert resolve_columns(SPEC, source) is SPEC and source.calls == 0
+    assert resolve_columns(unresolved(), source).columns == ("Col_A", "Col_B", "Notes")
+    assert source.calls == 1
+
+
+def test_resolve_columns_failures_say_what_to_do():
+    with pytest.raises(dg.Failure, match="no columns found.*SELECT"):
+        resolve_columns(unresolved(), FakeColumns([]))
+    with pytest.raises(dg.Failure, match="Available columns.*Fix the stream's select"):
+        resolve_columns(unresolved(exclude=["nope"]), FakeColumns(AVAILABLE))

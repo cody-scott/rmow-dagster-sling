@@ -41,6 +41,12 @@ class FakeSqliteChangeTracking(SqlServerChangeTracking):
         )[0]
         return ChangeTrackingVersions(int(row["cur"]), int(row["mv"]))
 
+    def get_columns(self, spec):
+        rows = Connection(spec.source_conn).exec(
+            f"select name from pragma_table_info('{spec.table_name.lower()}') order by cid"
+        )
+        return [row["name"] for row in rows if row["name"] != "ver"]  # `ver` is the fake's CT version
+
     def snapshot_sql(self, spec, current_version):
         cols = ", ".join([*spec.primary_key, *spec.columns])
         return (
@@ -246,23 +252,6 @@ def test_change_tracking_in_defaults_applies_to_every_stream():
     assert not is_change_tracking_stream(replication, "dbo.B")
 
 
-def test_change_tracking_stream_without_select_is_rejected(tmp_path):
-    replication = """
-        source: SRC
-        target: TGT
-        streams:
-          dbo.JOBS:
-            primary_key: [id]
-            object: main.jobs
-            meta: {change_tracking: true}
-    """
-    attributes = {"replications": [{"path": "replication.yaml"}]}
-    with pytest.raises(Exception) as error:
-        with load(CHANGE_TRACKING_TYPE, attributes, {"replication.yaml": replication}):
-            pass
-    assert "need select" in str(error.value) + str(error.value.__cause__)
-
-
 def load_error(replication):
     attributes = {"replications": [{"path": "replication.yaml"}]}
     with pytest.raises(Exception) as error:
@@ -298,6 +287,34 @@ def test_wildcard_change_tracking_stream_is_rejected():
     """)
     assert "'dbo.*'" in message
     assert "list each table" in message
+
+
+def test_change_tracking_stream_mixing_included_and_excluded_columns_is_rejected():
+    message = load_error("""
+        source: SRC
+        target: TGT
+        streams:
+          dbo.JOBS:
+            primary_key: [id]
+            select: [status, -notes]
+            meta: {change_tracking: true}
+    """)
+    assert "'dbo.JOBS'" in message
+    assert "can't mix included and excluded" in message
+
+
+def test_change_tracking_stream_excluding_a_key_column_is_rejected():
+    message = load_error("""
+        source: SRC
+        target: TGT
+        streams:
+          dbo.JOBS:
+            primary_key: [id]
+            select: [-ID]
+            meta: {change_tracking: true}
+    """)
+    assert "'dbo.JOBS'" in message
+    assert "excludes primary key columns" in message
 
 
 def test_wildcard_plain_stream_still_loads():
@@ -456,6 +473,87 @@ def test_sling_failure_does_not_advance_the_version(two_tables, monkeypatch):
     assert env.run().success
     assert env.md("jobs", "change_tracking_previous_version") == 3
     assert env.target("select id, col_a from dbo__jobs where id = 4") == [(4, "d")]
+
+
+def select_env(tmp_path, streams):
+    """A SQLite `jobs` source table and a replication whose dbo.JOBS stream has these settings."""
+    src, tgt = tmp_path / "src.db", tmp_path / "tgt.db"
+    db = sqlite3.connect(src)
+    db.execute("create table jobs (ID int, job_date text, col_a text, notes text, ver int)")
+    db.execute("create table change_tracking_meta (tbl text, min_valid int)")
+    db.execute("insert into change_tracking_meta values ('jobs', 1)")
+    db.execute("insert into jobs values (1, '2026-12-01', 'a', 'n1', 1)")
+    db.commit()
+    replication = {
+        "source": "SRC", "target": "TGT",
+        "defaults": {"object": "main.{stream_schema}__{stream_table}", "meta": {"change_tracking": True}},
+        "streams": {"dbo.JOBS": {"primary_key": ["id", "job_date"], **streams}},
+    }
+    attributes = {
+        "connections": {
+            "SRC": {"type": "sqlite", "instance": str(src)},
+            "TGT": {"type": "sqlite", "instance": str(tgt)},
+        },
+        "replications": [{"path": "replication.yaml"}],
+    }
+    return db, tgt, attributes, {"replication.yaml": yaml.safe_dump(replication)}
+
+
+@pytest.mark.parametrize(
+    "streams, expected",
+    [
+        ({}, ["id", "job_date", "col_a", "notes"]),
+        ({"select": "*"}, ["id", "job_date", "col_a", "notes"]),
+        ({"select": ["-NOTES"]}, ["id", "job_date", "col_a"]),
+        ({"select": ["col_a"]}, ["id", "job_date", "col_a"]),
+    ],
+)
+def test_select_forms_pick_the_replicated_columns(tmp_path, streams, expected):
+    db, tgt, attributes, files = select_env(tmp_path, streams)
+    with load(FAKE_TYPE, attributes, files) as (_, defs):
+        result = defs.resolve_implicit_global_asset_job_def().execute_in_process(
+            instance=dg.DagsterInstance.ephemeral()
+        )
+        assert result.success
+    columns = [row[1].lower() for row in sqlite3.connect(tgt).execute("pragma table_info(dbo__jobs)")]
+    assert columns == [*expected, "change_op", "change_version"]
+
+
+def test_select_excluding_an_unknown_column_fails_the_run_listing_the_columns(tmp_path):
+    db, tgt, attributes, files = select_env(tmp_path, {"select": ["-nope"]})
+    with load(FAKE_TYPE, attributes, files) as (_, defs):
+        result = defs.resolve_implicit_global_asset_job_def().execute_in_process(
+            instance=dg.DagsterInstance.ephemeral(), raise_on_error=False
+        )
+    assert not result.success
+    message = result.get_step_failure_events()[0].step_failure_data.error.message
+    assert "excludes columns ['nope']" in message
+    assert "Available columns: ID, job_date, col_a, notes" in message
+
+
+def test_command_line_preview_uses_a_placeholder_when_columns_are_read_at_run_time(
+    tmp_path, monkeypatch, capsys
+):
+    from sling_change_tracking.__main__ import PLACEHOLDER_COLUMN, main
+
+    (tmp_path / "replication.yaml").write_text(textwrap.dedent("""
+        source: SRC
+        target: TGT
+        streams:
+          dbo.CASES:
+            primary_key: [case_id]
+            select: [-notes, -attachment]
+            meta: {change_tracking: true}
+    """))
+    (tmp_path / "defs.yaml").write_text(yaml.safe_dump({
+        "type": CHANGE_TRACKING_TYPE,
+        "attributes": {"replications": [{"path": "replication.yaml"}]},
+    }))
+    monkeypatch.setattr("sys.argv", ["prog", "preview", str(tmp_path / "defs.yaml")])
+    main()
+    out = capsys.readouterr().out
+    assert "every column, except notes, attachment, read from INFORMATION_SCHEMA at run time" in out
+    assert f"t.[{PLACEHOLDER_COLUMN}]" in out
 
 
 def test_command_line_rejects_a_tables_yaml(tmp_path, monkeypatch, capsys):

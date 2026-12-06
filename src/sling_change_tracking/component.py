@@ -24,9 +24,13 @@ The defs.yaml and replication.yaml are the same as dagster-sling's; only `type:`
     streams:
       dbo.CUSTOMERS:                    # a plain Sling stream, run as usual
         mode: full-refresh
-      dbo.JOBS:                         # a Change Tracking stream
+      dbo.JOBS:                         # a Change Tracking stream, every column
         primary_key: [id, job_date]
-        select: [customer_id, status, amount]
+        meta:
+          change_tracking: true
+      dbo.CASES:                        # a Change Tracking stream, all but two columns
+        primary_key: [case_id]
+        select: [-notes, -attachment]
         meta:
           change_tracking: true
 
@@ -57,7 +61,7 @@ from dagster_sling.components.sling_replication_collection.component import (
 )
 
 from .assets import plan_for_run, run_metadata
-from .config import ChangeTrackedTable
+from .config import ChangeTrackedTable, parse_select
 from .source import SqlServerChangeTracking
 
 CHANGE_TRACKING_META_KEY = "change_tracking"
@@ -107,16 +111,16 @@ def change_tracking_spec(
         primary_key = [primary_key]
     if not primary_key:
         raise ValueError(f"{where}: Change Tracking streams need primary_key")
-    select = settings.get("select")
-    if not select:
-        raise ValueError(
-            f"{where}: Change Tracking streams need select, listing the columns to replicate"
-        )
     try:
+        columns, exclude = parse_select(settings.get("select"), where)
+        if columns is not None:
+            keys = {column.lower() for column in primary_key}
+            columns = [column for column in columns if column.lower() not in keys]
         return ChangeTrackedTable(
             table=stream_name,
             primary_key=primary_key,
-            columns=[column for column in select if column not in primary_key],
+            columns=columns,
+            exclude=exclude,
             source_conn=replication["source"],
             target_conn=replication["target"],
             target_object=_expand_object(settings.get("object") or stream_name, stream_name),
@@ -132,7 +136,8 @@ class ChangeTrackingComponent(SlingReplicationCollectionComponent):
     Takes the same attributes as dagster_sling.SlingReplicationCollectionComponent:
     `connections`, and `replications` (each with `path`, `op`, `translation`,
     `include_metadata`). Mark a stream as Change Tracking with `meta.change_tracking: true`
-    and give it `primary_key` and `select`.
+    and give it `primary_key`. `select` is optional, as in Sling: missing or `*` for every
+    column, `[a, b]` for just those, `[-x, -y]` for all but those.
     """
 
     def build_source(self) -> SqlServerChangeTracking:

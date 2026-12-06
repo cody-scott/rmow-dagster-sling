@@ -13,16 +13,16 @@ defaults:
       group: source
 
 streams:
-  # Change Tracking: primary_key and select are required; mode is set on each run.
+  # Change Tracking: primary_key is required; mode is set on each run.
+  # No select: every column, read from the table on each run.
   dbo.JOBS:
     primary_key: [id, job_date]
-    select: [id, job_date, col_a, col_b, col_c]
     meta:
       change_tracking: true
 
   dbo.CASES:
     primary_key: [case_id]
-    select: [case_id, status, opened_at]
+    select: [-notes]                # every column except notes; or [a, b] for just those
     meta:
       change_tracking: true
       dagster:

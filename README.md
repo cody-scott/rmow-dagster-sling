@@ -66,8 +66,11 @@ defaults:
 streams:
   dbo.JOBS:
     primary_key: [id, job_date]
-    select: [id, job_date, customer_id, status, amount]
-    meta: {change_tracking: true}                     # loaded from Change Tracking
+    meta: {change_tracking: true}                     # loaded from Change Tracking, every column
+  dbo.CASES:
+    primary_key: [case_id]
+    select: [-notes]                                  # every column but notes
+    meta: {change_tracking: true}
   dbo.STATUS_CODES:
     mode: full-refresh                                # a plain Sling stream
 ```
