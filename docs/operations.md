@@ -35,7 +35,7 @@ import dagster as dg
 from sling_change_tracking import VERSION_KEY
 
 instance = dg.DagsterInstance.get()
-event = instance.get_latest_materialization_event(dg.AssetKey(["snowflake", "dispatch", "dbo", "jobs"]))
+event = instance.get_latest_materialization_event(dg.AssetKey(["target", "dbo", "jobs"]))
 version = event.asset_materialization.metadata[VERSION_KEY].value if event else None
 ```
 
@@ -53,7 +53,7 @@ A full reload rebuilds the target table from a fresh snapshot. Use it when:
 - the run failed because retention was exceeded;
 - the target table was dropped, truncated or edited by hand;
 - you want to clear out soft-deleted rows;
-- you changed `columns` and want the existing rows filled in too.
+- you changed `select` and want the existing rows filled in too.
 
 Launch the asset with the run tag `change_tracking/full_reload=true`. The value isn't case-sensitive; any value other than `true` is ignored.
 
@@ -62,13 +62,13 @@ Launch the asset with the run tag `change_tracking/full_reload=true`. The value 
 **From the command line:**
 
 ```bash
-# one table: -o takes the asset's step name, which is its key joined with "__"
-dagster job execute -f definitions.py -j __ASSET_JOB \
+# one stream: -o takes the stream's op name
+dagster job execute -m my_project.definitions -j __ASSET_JOB \
     --tags '{"change_tracking/full_reload": "true"}' \
-    -o snowflake__dispatch__dbo__jobs
+    -o replication__dbo_jobs
 
-# every table
-dagster job execute -f definitions.py -j __ASSET_JOB \
+# every stream
+dagster job execute -m my_project.definitions -j __ASSET_JOB \
     --tags '{"change_tracking/full_reload": "true"}'
 ```
 
@@ -87,44 +87,45 @@ dbo.JOBS: last synced CT version 48190 is older than the oldest retained version
 so changes may have been lost. Re-run with tag change_tracking/full_reload=true to reload the table.
 ```
 
-Only that table fails; the others load as usual. To recover, run a [full reload](#full-reload) of that table.
+Only that stream's op fails; the others load as usual. To recover, run a [full reload](#full-reload) of that table.
 
 The same failure appears if someone disables and re-enables Change Tracking on the table after changes were made, because that also throws away its history.
 
 ## Adding a table
 
-1. Have a DBA enable Change Tracking on it and grant access. To print the statements:
-
-   ```bash
-   python -m sling_change_tracking dba-setup tables.yaml --user svc_sling
-   ```
-
-2. Add it to `tables.yaml`:
+1. Add it as a stream in `replication.yaml`:
 
    ```yaml
-     - table: dbo.INVOICES
+     dbo.INVOICES:
        primary_key: [invoice_id]
-       columns: [job_id, issued_on, total]
+       select: [invoice_id, job_id, issued_on, total]
+       meta: {change_tracking: true}
    ```
 
-3. Check its SQL: `python -m sling_change_tracking preview tables.yaml --table dbo.INVOICES`
+2. Have a DBA enable Change Tracking on it and grant access. To print the statements:
+
+   ```bash
+   python -m sling_change_tracking dba-setup defs/dispatch/defs.yaml --user svc_sling
+   ```
+
+3. Check its SQL: `python -m sling_change_tracking preview defs/dispatch/defs.yaml --table dbo.INVOICES`
 4. Deploy. Its first run is a snapshot.
 
 ## Adding or removing a column
 
 **Adding a column:**
 
-1. Add it to `columns`.
+1. Add it to the stream's `select`.
 2. Deploy. Rows that change from now on get the new column filled in. Rows loaded earlier don't, because Sling adds the column to the target as null.
 3. To fill it in for every row, run a [full reload](#full-reload).
 
-**Removing a column:** take it out of `columns` and deploy. The target column stays, but it isn't updated any more. Drop it in the target if you don't want it.
+**Removing a column:** take it out of `select` and deploy. The target column stays, but it isn't updated any more. Drop it in the target if you don't want it.
 
-**A source column renamed or dropped while it's still in `columns`:** runs for that table fail with an "invalid column name" error from SQL Server. Because the version isn't advanced, no changes are lost. Update `columns`, deploy, and the next run catches up.
+**A source column renamed or dropped while it's still in `select`:** runs for that stream fail with an "invalid column name" error from SQL Server. Because the version isn't advanced, no changes are lost. Update `select`, deploy, and the next run catches up.
 
 ## Removing a table
 
-Take it out of the config and deploy. The target table and its history in Dagster stay until you remove them. Ask a DBA to disable Change Tracking on the table when nothing else uses it:
+Take its stream out of `replication.yaml` and deploy. The target table and its history in Dagster stay until you remove them. Ask a DBA to disable Change Tracking on the table when nothing else uses it:
 
 ```sql
 ALTER TABLE [dbo].[OLD_TABLE] DISABLE CHANGE_TRACKING;
@@ -136,19 +137,13 @@ ALTER TABLE [dbo].[OLD_TABLE] DISABLE CHANGE_TRACKING;
 - **Longer retention costs little.** The history lives in internal tables that grow with the number of changes, not the size of the table. 7 to 14 days is common.
 - **Runs are cheap when nothing changed.** A run with no changes reads two version numbers, runs one empty query, and writes nothing.
 
-```python
-build_definitions(specs, cron_schedule="*/15 * * * *")   # every 15 minutes
-build_definitions(specs, cron_schedule="0 * * * *")      # hourly
-build_definitions(specs, cron_schedule="0 2 * * *")      # nightly at 02:00
-```
-
-Different tables can run on different schedules. See [Recipes](recipes.md#different-schedules-for-different-tables).
+The schedule lives beside the component (see [Configuration](configuration.md#schedules)). Common cron strings: `*/15 * * * *` (every 15 minutes), `0 * * * *` (hourly), `0 2 * * *` (nightly at 02:00). Different streams can run on different schedules. See [Recipes](recipes.md#different-schedules-for-different-streams).
 
 ## Concurrency
 
 Two incremental runs of the same table at once are harmless: both merge the same changes. What you want to avoid is an incremental run overlapping a full reload.
 
-Each asset is in its own Dagster concurrency pool, `change_tracking_{schema}_{table}`. Limit a pool to one run at a time:
+Each Change Tracking op is in its own Dagster concurrency pool, `change_tracking_{schema}_{table}`, unless the replication's `op.pool` sets one. Limit a pool to one run at a time:
 
 ```bash
 dagster instance concurrency set change_tracking_dbo_jobs 1
@@ -175,22 +170,22 @@ Things worth alerting on:
 A freshness policy that marks a table as failing if it hasn't materialized in 3 hours:
 
 ```python
+# my_project/definitions.py
 from datetime import timedelta
+from pathlib import Path
 
 import dagster as dg
-from sling_change_tracking import change_tracking_assets, load_tables
 
 policy = dg.FreshnessPolicy.time_window(warn_window=timedelta(hours=2), fail_window=timedelta(hours=3))
 
-assets = dg.map_asset_specs(
-    lambda spec: spec.replace_attributes(freshness_policy=policy),
-    change_tracking_assets(load_tables("tables.yaml")),
-)
 
-defs = dg.Definitions(
-    assets=assets,
-    schedules=[dg.ScheduleDefinition(name="hourly", target=assets, cron_schedule="0 * * * *")],
-)
+@dg.definitions
+def defs():
+    loaded = dg.load_from_defs_folder(path_within_project=Path(__file__).parent)
+    return loaded.map_resolved_asset_specs(
+        func=lambda spec: spec.replace_attributes(freshness_policy=policy),
+        selection=dg.AssetSelection.groups("dispatch"),
+    )
 ```
 
 Dagster shows each asset's freshness in the UI, and you can alert on it. This uses Dagster's newer freshness policies, and was checked with Dagster 1.13.
@@ -208,7 +203,7 @@ flowchart TD
     on -- no --> enable["DBA: ALTER TABLE …<br/>ENABLE CHANGE_TRACKING"]
     on -- yes --> grant["DBA: GRANT VIEW<br/>CHANGE TRACKING"]
     msg -- "older than the oldest<br/>retained version" --> reload["Run a full reload"]
-    msg -- "Invalid column name" --> cols["Fix columns / primary_key<br/>in the config, deploy"]
+    msg -- "Invalid column name" --> cols["Fix select / primary_key<br/>in replication.yaml, deploy"]
     msg -- "SELECT permission<br/>was denied" --> sel["DBA: GRANT SELECT"]
     msg -- "Could not download<br/>sling binary" --> bin["Install Sling,<br/>set SLING_BINARY"]
     fixurl & enable & grant & cols & sel & bin --> rerun(["Re-run. Nothing is lost:<br/>the version wasn't advanced"])
@@ -246,7 +241,7 @@ See [Retention exceeded](#retention-exceeded).
 
 ### `Invalid column name 'x'` from SQL Server
 
-A column in `columns` or `primary_key` doesn't exist in the source, perhaps because it was renamed. Fix the config. No changes are lost, because the version wasn't advanced.
+A column in `select` or `primary_key` doesn't exist in the source, perhaps because it was renamed. Fix the stream in `replication.yaml`. No changes are lost, because the version wasn't advanced.
 
 ### `The SELECT permission was denied on the object 'JOBS'`
 
@@ -254,7 +249,7 @@ A column in `columns` or `primary_key` doesn't exist in the source, perhaps beca
 
 ### The target table is missing after the first run
 
-The source table was empty. Sling doesn't create a table for an empty stream. The run still succeeded and recorded its version, and the table appears with the first change. To create it straight away, set `SLING_ALLOW_EMPTY: "true"` in that table's `sling_env` (see [Configuration](configuration.md#sling_env)), then run a full reload.
+The source table was empty. Sling doesn't create a table for an empty stream. The run still succeeded and recorded its version, and the table appears with the first change. To create it straight away, set `SLING_ALLOW_EMPTY: true` in the replication's `env` (see [Configuration](configuration.md#sling-options)), then run a full reload.
 
 ### The target only has a handful of rows
 

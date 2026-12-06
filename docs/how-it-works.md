@@ -2,7 +2,7 @@
 
 ## A run, step by step
 
-Each table is a Dagster asset. When it materializes:
+Each stream in the replication file is its own Dagster asset and op. Plain streams run through Sling as dagster-sling runs them. When a Change Tracking stream (`meta.change_tracking: true`) materializes:
 
 1. **Read the versions.** SQL Server reports two numbers:
    - `CHANGE_TRACKING_CURRENT_VERSION()`: the latest committed change in the database.
@@ -73,17 +73,17 @@ sequenceDiagram
 
 ## What lands in the target
 
-The target table holds the primary key columns, the `columns` you listed, and these extra columns:
+The target table holds the primary key columns, the other columns in the stream's `select`, and these extra columns:
 
 | Column | Type | Meaning |
 | --- | --- | --- |
 | `change_op` | `varchar(1)` | `I` insert, `U` update, `D` delete. Snapshot rows are `I`. |
 | `change_version` | `bigint` | The Change Tracking version of the row's latest change. Snapshot rows get the version the snapshot started from. |
-| `_sling_loaded_at` | timestamp | When Sling loaded the row. On by default; turn it off with `sling_env: {}`. |
+| `_sling_loaded_at` | timestamp | When Sling loaded the row. Only if the replication sets `env: {SLING_LOADED_AT_COLUMN: true}`. |
 
 The target has **one row per primary key**. Incremental runs merge on the key: they update the existing row or insert a new one.
 
-The default table name is `{target_schema}.{schema}__{table}`, in lowercase. For example, `dbo.JOBS` with `target_schema: raw_dispatch` becomes `raw_dispatch.dbo__jobs`.
+The table is the stream's `object`, as in any Sling replication. For example, `dbo.JOBS` with `defaults: {object: raw_dispatch.{stream_schema}__{stream_table}}` lands in `raw_dispatch.dbo__JOBS` (Snowflake upper-cases it).
 
 ## How each kind of change appears
 
@@ -102,7 +102,7 @@ Every case below runs against a real SQL Server in the [smoke tests](development
 | deletes, then re-inserts the same key | `U`, with the new values | |
 | changes a primary key value | `D` for the old key **and** `I` for the new key | Change Tracking treats it as delete + insert |
 | inserts a row with an old business date | `I`, with its values | The reason to use Change Tracking at all |
-| changes a column that isn't in `columns` | `U`, with the listed columns unchanged | The row is touched, but no listed value changed |
+| changes a column that isn't in `select` | `U`, with the listed columns unchanged | The row is touched, but no listed value changed |
 | makes no changes | nothing | The run succeeds, `rows_loaded = 0`, and the version stays the same |
 
 ### A row's `change_op` over time

@@ -3,12 +3,13 @@
 Everything listed here can be imported from `sling_change_tracking`.
 
 ```python
-from sling_change_tracking import build_definitions, load_tables, change_tracked_table  # ...
+from sling_change_tracking import ChangeTrackingComponent, SqlServerChangeTracking  # ...
 ```
 
+Most projects use only the component, from YAML. The rest is for subclassing it or its source.
+
 - [Component](#component): `ChangeTrackingComponent`
-- [Building definitions](#building-definitions): `build_definitions`, `change_tracking_assets`, `change_tracking_asset`
-- [Table specs](#table-specs): `load_tables`, `change_tracked_table`, `ChangeTrackedTable`
+- [Table specs](#table-specs): `ChangeTrackedTable`
 - [The source](#the-source): `SqlServerChangeTracking`, `ChangeTrackingVersions`
 - [Planning](#planning): `plan_load`, `LoadPlan`, `get_last_synced_version`
 - [Constants](#constants)
@@ -18,7 +19,7 @@ from sling_change_tracking import build_definitions, load_tables, change_tracked
 
 ### `ChangeTrackingComponent`
 
-A drop-in replacement for `dagster_sling.SlingReplicationCollectionComponent`, registered as `sling_change_tracking.ChangeTrackingComponent`. It takes the same attributes (`connections`, `resource`, and `replications` with `path`, `op`, `translation`, `include_metadata`). Streams with `meta.change_tracking: true` are loaded from Change Tracking; other streams run through Sling as usual. Every stream gets its own op. See [Configuration](configuration.md#dagster-component).
+A drop-in replacement for `dagster_sling.SlingReplicationCollectionComponent`, registered as `sling_change_tracking.ChangeTrackingComponent`. It takes the same attributes (`connections`, `resource`, and `replications` with `path`, `op`, `translation`, `include_metadata`). Streams with `meta.change_tracking: true` are loaded from Change Tracking; other streams run through Sling as usual. Every stream gets its own op. See [Configuration](configuration.md).
 
 Methods you can override in a subclass:
 
@@ -40,90 +41,49 @@ class MyComponent(ChangeTrackingComponent):
         return MySource()
 ```
 
-## Building definitions
-
-### `build_definitions(specs, *, cron_schedule=None, schedule_name="change_tracking_schedule", source=None) -> dg.Definitions`
-
-Builds one asset per spec, plus an optional schedule that materializes all of them.
-
-| Parameter | Type | Description |
-| --- | --- | --- |
-| `specs` | `Sequence[ChangeTrackedTable]` | The tables. |
-| `cron_schedule` | `str \| None` | A cron string, e.g. `"0 * * * *"`. If not given, no schedule is created. |
-| `schedule_name` | `str` | The schedule's name. Must be unique within your code location. |
-| `source` | `SqlServerChangeTracking \| None` | Overrides how versions and SQL are produced. See [Recipes](recipes.md#adding-a-constant-column-such-as-the-source-system). |
-
-```python
-defs = build_definitions(load_tables("tables.yaml"), cron_schedule="0 * * * *", schedule_name="dispatch_hourly")
-```
-
-### `change_tracking_assets(specs, source=None) -> list[dg.AssetsDefinition]`
-
-The assets, with no schedule or `Definitions`. Use it to assemble your own definitions:
-
-```python
-assets = change_tracking_assets(load_tables("tables.yaml"))
-defs = dg.Definitions(assets=[*assets, my_other_asset], schedules=[...])
-```
-
-### `change_tracking_asset(spec, source=None) -> dg.AssetsDefinition`
-
-The asset for one table. Each asset has:
+Each Change Tracking stream's asset has:
 
 | Property | Value |
 | --- | --- |
-| key | `spec.asset_key` |
-| group | `spec.group_name` |
-| kinds | `sling`, `sqlserver` |
-| pool | `spec.pool` (`change_tracking_{schema}_{table}`) |
+| key, group, description, tags, deps | As dagster-sling gives them for the same stream |
+| kinds | `sling` (or what `translation` sets), plus `sqlserver` |
+| op name | `{op.name or file stem}__{stream}` (see [Configuration](configuration.md#one-op-per-stream)) |
+| pool | `op.pool` if set, otherwise `change_tracking_{schema}_{table}` |
 | definition metadata | `change_tracking/source_table`, `change_tracking/target_object`, `change_tracking/primary_key` |
-| materialization metadata | `change_tracking_version`, `change_tracking_previous_version`, `change_tracking_mode`, `rows_loaded` |
+| materialization metadata | `change_tracking_version`, `change_tracking_previous_version`, `change_tracking_mode`, `rows_loaded`, plus dagster-sling's (`dagster/row_count` and column schema with `include_metadata`) |
+
+`rows_loaded` is the number of rows Sling wrote in that run: the whole table for a snapshot, the changed rows for an incremental run. `-1` means it couldn't be read from Sling's log.
 
 ## Table specs
 
-### `load_tables(path) -> list[ChangeTrackedTable]`
-
-Reads a YAML file with `defaults` and `tables` (see [Configuration](configuration.md#yaml)). Raises `ValueError` naming the bad entry if a table is invalid, if no tables are listed, or if two tables share an asset key.
-
-```python
-specs = load_tables(Path(__file__).parent / "tables.yaml")
-```
-
-### `change_tracked_table(table, primary_key, columns, *, source_conn, target_conn, target_schema=None, target_object=None, asset_key_prefix=(), asset_key=None, group_name=None, sling_env=None, target_options=None, description=None) -> ChangeTrackedTable`
-
-Builds a spec and derives the target table and asset key that you don't give:
-
-```python
-spec = change_tracked_table(
-    "dbo.JOBS", ["id", "job_date"], ["status", "amount"],
-    source_conn="MSSQL_DISPATCH", target_conn="SNOWFLAKE_RAW",
-    target_schema="raw_dispatch", asset_key_prefix=["snowflake", "dispatch"],
-)
-spec.target_object              # 'raw_dispatch.dbo__jobs'
-spec.asset_key.to_user_string() # 'snowflake/dispatch/dbo/jobs'
-spec.pool                       # 'change_tracking_dbo_jobs'
-```
-
-Raises `ValueError` if neither `target_schema` nor `target_object` is given. [Configuration](configuration.md#settings-reference) describes every parameter.
-
 ### `ChangeTrackedTable`
 
-A frozen dataclass: the full spec for one table, with nothing derived. Lists are stored as tuples.
+A frozen dataclass: what the component builds for each Change Tracking stream, and what `SqlServerChangeTracking`'s methods receive. You don't create one yourself unless you're testing a source subclass. Lists are stored as tuples.
 
-| Field | Type |
-| --- | --- |
-| `table` | `str` |
-| `primary_key` | `tuple[str, ...]` |
-| `columns` | `tuple[str, ...]` |
-| `source_conn`, `target_conn`, `target_object` | `str` |
-| `asset_key` | `dg.AssetKey` |
-| `group_name`, `description` | `str \| None` |
-| `sling_env` | `Mapping[str, str]` (default `{"SLING_LOADED_AT_COLUMN": "true"}`) |
-| `target_options` | `Mapping[str, Any]` |
+| Field | Type | From the stream |
+| --- | --- | --- |
+| `table` | `str` | The stream name, `schema.table` |
+| `primary_key` | `tuple[str, ...]` | `primary_key` |
+| `columns` | `tuple[str, ...]` | `select`, without the key columns |
+| `source_conn`, `target_conn` | `str` | The replication's `source` and `target` |
+| `target_object` | `str` | `object`, with `{stream_schema}`, `{stream_table}` and `{stream_name}` filled in |
+| `asset_key` | `dg.AssetKey` | The asset's key |
 
 These properties are derived from the fields: `schema_name` (`"dbo"`), `table_name` (`"JOBS"`), and `pool` (`"change_tracking_dbo_jobs"`).
 
 Identifiers are checked when the spec is built: see [Validation](configuration.md#validation).
+
+```python
+import dagster as dg
+from sling_change_tracking import ChangeTrackedTable, SqlServerChangeTracking
+
+spec = ChangeTrackedTable(
+    table="dbo.JOBS", primary_key=["id", "job_date"], columns=["status", "amount"],
+    source_conn="MSSQL_DISPATCH", target_conn="SNOWFLAKE_RAW",
+    target_object="raw_dispatch.dbo__jobs", asset_key=dg.AssetKey(["target", "dbo", "jobs"]),
+)
+print(SqlServerChangeTracking().changes_sql(spec, last_version=100, current_version=120))
+```
 
 ## The source
 
@@ -169,7 +129,7 @@ A `NamedTuple`. `mode` is `FULL_REFRESH` or `INCREMENTAL`.
 
 ### `get_last_synced_version(context) -> int | None`
 
-The `change_tracking_version` from the asset's latest materialization, or `None` if there isn't one. It's called inside the asset; you can also use it in your own assets.
+The `change_tracking_version` from the asset's latest materialization, or `None` if there isn't one. The component calls it on each run; you can also use it in your own assets.
 
 ## Constants
 
@@ -184,14 +144,14 @@ The `change_tracking_version` from the asset's latest materialization, or `None`
 
 ## Command line
 
-Neither command connects to anything; they only print SQL. `CONFIG` is a `tables.yaml` or a `ChangeTrackingComponent` `defs.yaml`; for a `defs.yaml`, the Change Tracking streams of its replications are used.
+Neither command connects to anything; they only print SQL. `CONFIG` is a `ChangeTrackingComponent` `defs.yaml`, and the Change Tracking streams of its replications are used. A file without `attributes:` (such as an old `tables.yaml`) is rejected with a pointer to [Configuration](configuration.md#command-line).
 
 ### `python -m sling_change_tracking preview CONFIG [--table T] [--last-version N] [--current-version N]`
 
 Prints the snapshot and changes SQL for each table, or for just `--table`.
 
 ```bash
-python -m sling_change_tracking preview tables.yaml --table dbo.JOBS --last-version 100 --current-version 120
+python -m sling_change_tracking preview defs/dispatch/defs.yaml --table dbo.JOBS --last-version 100 --current-version 120
 ```
 
 ### `python -m sling_change_tracking dba-setup CONFIG --user LOGIN [--retention-days N]`
@@ -199,5 +159,5 @@ python -m sling_change_tracking preview tables.yaml --table dbo.JOBS --last-vers
 Prints the `ALTER DATABASE`, `ALTER TABLE … ENABLE CHANGE_TRACKING` and `GRANT` statements for every table. `--retention-days` defaults to 14.
 
 ```bash
-python -m sling_change_tracking dba-setup tables.yaml --user svc_sling --retention-days 7
+python -m sling_change_tracking dba-setup defs/dispatch/defs.yaml --user svc_sling --retention-days 7
 ```

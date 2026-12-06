@@ -57,7 +57,7 @@ from dagster_sling.components.sling_replication_collection.component import (
 )
 
 from .assets import plan_for_run, run_metadata
-from .config import ChangeTrackedTable, change_tracked_table
+from .config import ChangeTrackedTable
 from .source import SqlServerChangeTracking
 
 CHANGE_TRACKING_META_KEY = "change_tracking"
@@ -68,6 +68,15 @@ _REPLACED_STREAM_KEYS = ("sql", "select", "mode", "update_key")
 
 def _op_name(base: str, stream_name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_]", "_", f"{base}__{stream_name}").lower()
+
+
+def _expand_object(template: str, stream_name: str) -> str:
+    """Fill in Sling's stream placeholders, for metadata and the command line (Sling does its own)."""
+    schema, _, table = stream_name.partition(".")
+    values = {"{stream_schema}": schema, "{stream_table}": table, "{stream_name}": stream_name}
+    for placeholder, value in values.items():
+        template = template.replace(placeholder, value)
+    return template
 
 
 def stream_settings(replication: Mapping[str, Any], stream_name: str) -> dict[str, Any]:
@@ -103,16 +112,18 @@ def change_tracking_spec(
         raise ValueError(
             f"{where}: Change Tracking streams need select, listing the columns to replicate"
         )
-    return change_tracked_table(
-        stream_name,
-        primary_key,
-        [column for column in select if column not in primary_key],
-        source_conn=replication["source"],
-        target_conn=replication["target"],
-        target_object=settings.get("object") or stream_name,
-        asset_key=asset_key,
-        sling_env={},
-    )
+    try:
+        return ChangeTrackedTable(
+            table=stream_name,
+            primary_key=primary_key,
+            columns=[column for column in select if column not in primary_key],
+            source_conn=replication["source"],
+            target_conn=replication["target"],
+            target_object=_expand_object(settings.get("object") or stream_name, stream_name),
+            asset_key=asset_key,
+        )
+    except ValueError as error:
+        raise ValueError(f"{where}: {error}") from error
 
 
 class ChangeTrackingComponent(SlingReplicationCollectionComponent):
@@ -254,6 +265,7 @@ class ChangeTrackingComponent(SlingReplicationCollectionComponent):
         run_config["defaults"] = {k: v for k, v in defaults.items() if k not in _REPLACED_STREAM_KEYS}
 
         # Raises if Sling fails, so the version is not advanced.
+        logs_before = len(list(sling.stream_raw_logs()))
         events = sling.replicate(
             context=context, replication_config=run_config, dagster_sling_translator=translator
         )
@@ -262,11 +274,24 @@ class ChangeTrackingComponent(SlingReplicationCollectionComponent):
         if "row_count" in replication_spec_model.include_metadata:
             events = events.fetch_row_count()
 
+        events = list(events)  # runs Sling
+        rows_loaded = parse_rows_loaded("\n".join(list(sling.stream_raw_logs())[logs_before:]))
+
         for event in events:
             yield dg.MaterializeResult(
                 asset_key=context.asset_key,  # one stream per op
-                metadata={**(event.metadata or {}), **run_metadata(plan, current_version, last_version)},
+                metadata={
+                    **(event.metadata or {}),
+                    **run_metadata(plan, current_version, last_version),
+                    "rows_loaded": rows_loaded,
+                },
             )
+
+
+def parse_rows_loaded(sling_output: str) -> int:
+    """Rows Sling loaded, from its log, or -1 if it can't be found."""
+    match = re.search(r"inserted (\d+) rows", sling_output)
+    return int(match.group(1)) if match else -1
 
 
 def load_component_tables(defs_yaml: str | Path) -> list[ChangeTrackedTable]:
@@ -276,7 +301,14 @@ def load_component_tables(defs_yaml: str | Path) -> list[ChangeTrackedTable]:
     Asset keys here are placeholders; the command line doesn't use them.
     """
     path = Path(defs_yaml)
-    attributes = (yaml.safe_load(path.read_text()) or {}).get("attributes") or {}
+    data = yaml.safe_load(path.read_text()) or {}
+    if "attributes" not in data:
+        raise ValueError(
+            f"{path} is not a component defs.yaml (it has no `attributes:`). The tables.yaml format "
+            "was removed: move the tables into a replication.yaml as streams with "
+            "`meta: {change_tracking: true}`. See docs/configuration.md."
+        )
+    attributes = data["attributes"] or {}
     specs = []
     for replication_spec in attributes.get("replications") or []:
         replication = yaml.safe_load((path.parent / replication_spec["path"]).read_text()) or {}

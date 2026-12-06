@@ -1,6 +1,14 @@
 # Using the data downstream
 
-The raw tables hold one row per primary key, plus `change_op`, `change_version` and `_sling_loaded_at`. This page shows how to query them, and how to build dbt models that don't miss late or deleted rows.
+The raw tables hold one row per primary key, plus `change_op` and `change_version`. This page shows how to query them, and how to build dbt models that don't miss late or deleted rows.
+
+The examples also use `_sling_loaded_at`, the time Sling loaded each row. Incremental models need it (see [below](#incremental-models-filter-on-_sling_loaded_at)). Turn it on in the replication file:
+
+```yaml
+# replication.yaml
+env:
+  SLING_LOADED_AT_COLUMN: true
+```
 
 ## Querying the raw table
 
@@ -45,7 +53,7 @@ sources:
       - name: dbo__jobs
         meta:
           dagster:
-            asset_key: ["snowflake", "dispatch", "dbo", "jobs"]   # matches the replication asset
+            asset_key: ["target", "dbo", "jobs"]                  # matches the replication asset
         columns:
           - name: change_op
             tests:
@@ -54,10 +62,10 @@ sources:
       - name: dbo__cases
         meta:
           dagster:
-            asset_key: ["snowflake", "dispatch", "dbo", "cases"]
+            asset_key: ["target", "dbo", "cases"]
 ```
 
-The asset key is `asset_key_prefix + [schema, table]`, lowercase, unless you set `asset_key`. Run `python -m sling_change_tracking preview tables.yaml` to print each table's asset key.
+The replication asset's key is the one dagster-sling gives the stream (see [Configuration](configuration.md#asset-keys-and-names)), unless you set `meta.dagster.asset_key`. Run `dg list defs` to print every asset key. If you use dagster-dbt's component, you can instead set the keys in its `translation`.
 
 ## A staging model that drops deletes
 

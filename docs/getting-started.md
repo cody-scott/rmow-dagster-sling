@@ -45,48 +45,67 @@ The table must have a primary key. Change Tracking can't be enabled without one.
 
 Once your config lists more tables, the package can write these statements for you. See [step 4](#4-check-the-sql-before-running).
 
-## 3. Describe the connections and tables
+## 3. Add the component
 
-Sling reads each connection from an environment variable that holds a URL. The variable's name is the connection name.
+`ChangeTrackingComponent` lives in a Dagster project's `defs/` folder, the same as dagster-sling's component. If you don't have a project yet, `uvx create-dagster project my-project` creates one. Then add a folder for the source database with two files.
 
-```bash
-export MSSQL_DISPATCH='sqlserver://svc_sling:S3cret%21@sql01.corp.local:1433?database=Dispatch'
-export SNOWFLAKE_RAW='snowflake://loader@myorg-myaccount/RAW?warehouse=LOADING&role=LOADER&private_key_path=/secrets/loader.p8'
-```
-
-Two details trip people up:
-
-- **The SQL Server database goes in `?database=`.** If you put it in the path (`…:1433/Dispatch`), the driver reads `Dispatch` as an *instance* name and connects to the login's default database. The run then fails with "Change Tracking is not enabled".
-- **Special characters in passwords must be URL-encoded.** For example, `!` is `%21` and `@` is `%40`.
-
-Now list the table in `tables.yaml`:
+`defs.yaml` holds the connections and points at the replication file:
 
 ```yaml
-defaults:
-  source_conn: MSSQL_DISPATCH          # connection names from above
-  target_conn: SNOWFLAKE_RAW
-  target_schema: raw_dispatch          # lands in raw_dispatch.dbo__jobs
-  asset_key_prefix: [snowflake, dispatch]
-  group_name: dispatch
-
-tables:
-  - table: dbo.JOBS
-    primary_key: [id, job_date]
-    columns: [customer_id, status, amount]   # notes is left out on purpose
+# defs/dispatch/defs.yaml
+type: sling_change_tracking.ChangeTrackingComponent
+attributes:
+  connections:
+    MSSQL_DISPATCH:
+      type: sqlserver
+      host: sql01.corp.local
+      port: 1433
+      database: Dispatch                 # always set; without it Sling connects to the login's default database
+      user: svc_sling
+      password: "{{ env.MSSQL_PASSWORD }}"
+    SNOWFLAKE_RAW:
+      type: snowflake
+      account: myorg-myaccount
+      user: loader
+      database: RAW
+      warehouse: LOADING
+      role: LOADER
+      private_key_path: "{{ env.SNOWFLAKE_PRIVATE_KEY_PATH }}"
+  replications:
+    - path: replication.yaml
 ```
 
-You list the columns to copy, and nothing else is copied. Here `notes` stays behind. A column added to the source later also stays behind until you add it to the config. [Configuration](configuration.md) covers every setting.
+`replication.yaml` is a normal Sling replication file. `meta: {change_tracking: true}` marks the stream as Change Tracking:
+
+```yaml
+# defs/dispatch/replication.yaml
+source: MSSQL_DISPATCH
+target: SNOWFLAKE_RAW
+env:
+  SLING_LOADED_AT_COLUMN: true           # adds a _sling_loaded_at timestamp column
+defaults:
+  object: raw_dispatch.{stream_schema}__{stream_table}   # lands in raw_dispatch.dbo__jobs
+  meta:
+    dagster: {group: dispatch}
+streams:
+  dbo.JOBS:
+    primary_key: [id, job_date]
+    select: [id, job_date, customer_id, status, amount]  # notes is left out on purpose
+    meta: {change_tracking: true}
+```
+
+You list the columns to copy in `select`, and nothing else is copied. Here `notes` stays behind. A column added to the source later also stays behind until you add it to `select`. [Configuration](configuration.md) covers every setting, and how to give connections as environment variables instead.
 
 ## 4. Check the SQL before running
 
 The `preview` command prints the SQL Sling will run. It connects to nothing.
 
 ```bash
-python -m sling_change_tracking preview tables.yaml --last-version 100 --current-version 120
+python -m sling_change_tracking preview defs/dispatch/defs.yaml --last-version 100 --current-version 120
 ```
 
 ```sql
--- ===== dbo.JOBS -> raw_dispatch.dbo__jobs  (asset snowflake/dispatch/dbo/jobs)
+-- ===== dbo.JOBS -> raw_dispatch.dbo__JOBS
 -- snapshot (first run / full reload), as of version 120
 select
     t.[id],
@@ -116,10 +135,10 @@ where changes.SYS_CHANGE_VERSION <= 120;
 
 To check permissions and column names, run both queries once in SSMS as `svc_sling`. Change the version numbers first: use `SELECT CHANGE_TRACKING_CURRENT_VERSION()` for the current version, and `0` for the last version.
 
-The `dba-setup` command writes the step 2 statements for every table in the file:
+The `dba-setup` command writes the step 2 statements for every Change Tracking stream:
 
 ```bash
-python -m sling_change_tracking dba-setup tables.yaml --user svc_sling --retention-days 14
+python -m sling_change_tracking dba-setup defs/dispatch/defs.yaml --user svc_sling --retention-days 14
 ```
 
 ```sql
@@ -131,26 +150,29 @@ GRANT VIEW CHANGE TRACKING ON [dbo].[JOBS] TO [svc_sling];
 GRANT SELECT ON [dbo].[JOBS] TO [svc_sling];
 ```
 
-## 5. Wire it into Dagster
+## 5. Add a schedule
+
+The component has no schedule, the same as dagster-sling's. Add one in a file beside the component's folder, not inside it:
 
 ```python
-# definitions.py
-from pathlib import Path
+# defs/dispatch_schedules.py
+import dagster as dg
 
-from sling_change_tracking import build_definitions, load_tables
-
-defs = build_definitions(
-    load_tables(Path(__file__).parent / "tables.yaml"),
-    cron_schedule="0 * * * *",              # hourly
-    schedule_name="dispatch_hourly",
+dispatch_hourly = dg.ScheduleDefinition(
+    name="dispatch_hourly",
+    target=dg.AssetSelection.groups("dispatch"),
+    cron_schedule="0 * * * *",
 )
 ```
 
-This gives you one asset per table, `snowflake/dispatch/dbo/jobs`, and a schedule that materializes all of them. Each table runs as its own step, so a failure in one table doesn't stop the others.
+Check that it loads, then start Dagster:
 
 ```bash
-dagster dev -f definitions.py
+dg check defs
+dg dev
 ```
+
+You get one asset per stream (`dbo.JOBS` here is `target/dbo/jobs`, the key dagster-sling gives it), each with its own op, `replication__dbo_jobs`. Streams run in parallel, so a failure in one doesn't stop the others.
 
 ## 6. First run: a full copy
 
@@ -182,7 +204,7 @@ from raw_dispatch.dbo__jobs order by id;
 | 2 | 2026-12-02 | open | 250.00 | I | 120 |
 | 3 | 2026-12-03 | done | 75.00 | I | 120 |
 
-Every snapshot row has `change_op = 'I'` and the version the snapshot started from. The table also has a `_sling_loaded_at` timestamp column.
+Every snapshot row has `change_op = 'I'` and the version the snapshot started from. The table also has a `_sling_loaded_at` timestamp column, from `SLING_LOADED_AT_COLUMN` in the replication's `env`.
 
 ## 7. Change some data, run again
 

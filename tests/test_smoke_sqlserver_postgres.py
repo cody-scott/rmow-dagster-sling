@@ -1,5 +1,6 @@
 """Smoke tests against real databases: SQL Server (Change Tracking) -> Postgres, through Dagster and Sling.
 
+Every test loads a ChangeTrackingComponent from a defs.yaml + replication.yaml, as a user would.
 Every path a run can take is exercised against a real SQL Server, so Change Tracking's own behaviour
 (what CHANGETABLE reports for each kind of change) is tested, not assumed. Each test gets a fresh
 source database, a fresh target schema and a fresh Dagster instance.
@@ -20,14 +21,10 @@ from urllib.parse import quote
 
 import dagster as dg
 import pytest
+import yaml
+from dagster.components.testing import create_defs_folder_sandbox
 
-from sling_change_tracking import (
-    FULL_RELOAD_TAG,
-    VERSION_KEY,
-    SqlServerChangeTracking,
-    build_definitions,
-    change_tracked_table,
-)
+from sling_change_tracking import FULL_RELOAD_TAG, VERSION_KEY, ChangeTrackingComponent, SqlServerChangeTracking
 
 pytestmark = pytest.mark.skipif(not os.environ.get("SMOKE_MSSQL_HOST"), reason="SMOKE_MSSQL_HOST not set")
 
@@ -83,36 +80,66 @@ def target_columns(table):
 # ---------------------------------------------------------------- harness
 
 
+class SmokeComponent(ChangeTrackingComponent):
+    """The real component, with a swappable Change Tracking reader so tests can commit mid-run."""
+
+    source = SqlServerChangeTracking()
+
+    def build_source(self):
+        return type(self).source
+
+
 class Smoke:
-    """Source tables, their specs, and one Dagster instance that keeps state across runs."""
+    """Source tables, the replication.yaml streams for them, and one Dagster instance that keeps
+    state across runs. Each run writes defs.yaml + replication.yaml and loads the component.
+
+    Connections are the SMOKE_MSSQL / SMOKE_PG environment variables (Sling reads connections
+    from the environment), so a test can point one at the wrong database.
+    """
 
     def __init__(self):
-        self.specs: dict[str, object] = {}
+        self.streams: dict[str, dict] = {}
         self.instance = dg.DagsterInstance.ephemeral()
         self.source = SqlServerChangeTracking()
 
-    def create_table(self, table, ddl, primary_key, columns, *, track=True, **spec_options):
-        """Create a source table (with Change Tracking unless track=False) and register its spec."""
+    def create_table(self, table, ddl, primary_key, columns, *, track=True, **stream_options):
+        """Create a source table (with Change Tracking unless track=False) and add its stream."""
         name = table.split(".")[1]
         mssql(f"create table {table} ({ddl}, constraint pk_{name} primary key ({', '.join(primary_key)}))")
         if track:
             mssql(f"alter table {table} enable change_tracking")
-        options = dict(source_conn="SMOKE_MSSQL", target_conn="SMOKE_PG", target_schema="landing",
-                       asset_key_prefix=["smoke"])
-        self.specs[table] = change_tracked_table(table, primary_key, columns, **{**options, **spec_options})
+        self.streams[table] = {
+            "object": f"landing.{table.replace('.', '__').lower()}",
+            "primary_key": primary_key,
+            "select": [*primary_key, *columns],
+            "meta": {"change_tracking": True},
+            **stream_options,
+        }
 
     def run(self, tags=None, expect_success=True):
-        defs = build_definitions(list(self.specs.values()), source=self.source)
-        result = defs.resolve_implicit_global_asset_job_def().execute_in_process(
-            instance=self.instance, tags=tags or {}, raise_on_error=False
-        )
+        SmokeComponent.source = self.source
+        defs_yaml = {
+            "type": "test_smoke_sqlserver_postgres.SmokeComponent",
+            "attributes": {"replications": [{"path": "replication.yaml"}]},
+        }
+        replication = {"source": "SMOKE_MSSQL", "target": "SMOKE_PG", "streams": self.streams}
+        with create_defs_folder_sandbox() as sandbox:
+            path = sandbox.defs_folder_path / "smoke"
+            path.mkdir()
+            (path / "defs.yaml").write_text(yaml.safe_dump(defs_yaml))
+            (path / "replication.yaml").write_text(yaml.safe_dump(replication))
+            with sandbox.load_component_and_build_defs(defs_path=path) as (_, defs):
+                result = defs.resolve_implicit_global_asset_job_def().execute_in_process(
+                    instance=self.instance, tags=tags or {}, raise_on_error=False
+                )
         if expect_success is not None:
             assert result.success == expect_success, self.failures(result) or "run unexpectedly succeeded"
         return result
 
     def md(self, table):
         """Latest materialization metadata for a source table, or None if it never materialized."""
-        entry = self.instance.get_latest_materialization_event(self.specs[table].asset_key)
+        key = dg.AssetKey(["target", *self.streams[table]["object"].split(".")])  # dagster-sling's default
+        entry = self.instance.get_latest_materialization_event(key)
         if entry is None:
             return None
         md = entry.asset_materialization.metadata
@@ -182,7 +209,7 @@ def test_first_run_snapshots_every_table(smoke, jobs, cases):
     ]
     assert cases() == [(10, "open", "I"), (11, "open", "I")]
     assert target_columns("dbo__jobs") == [
-        "id", "job_date", "col_a", "col_b", "change_op", "change_version", "_sling_loaded_at",
+        "id", "job_date", "col_a", "col_b", "change_op", "change_version",
     ]
     # snapshot rows carry the version the snapshot started from
     version = smoke.md("dbo.JOBS")["version"]
@@ -415,7 +442,7 @@ def test_column_casing_target_option(smoke):
     )
     mssql("insert dbo.STAFF values (1, 'Ana')")
     smoke.run()
-    assert target_columns("dbo__staff") == ["staff_id", "first_name", "change_op", "change_version", "_sling_loaded_at"]
+    assert target_columns("dbo__staff") == ["staff_id", "first_name", "change_op", "change_version"]
 
 
 def test_primary_key_update_arrives_as_delete_of_old_key_and_insert_of_new(smoke, jobs):
@@ -454,10 +481,10 @@ def test_key_only_table(smoke):
     ]
 
 
-def test_explicit_target_object_and_loaded_at_column_turned_off(smoke):
+def test_explicit_target_object(smoke):
     smoke.create_table(
         "dbo.ORDERS", "order_id int not null, total int", ["order_id"], ["total"],
-        target_object="landing.orders_custom", sling_env={},
+        object="landing.orders_custom",
     )
     mssql("insert dbo.ORDERS values (1, 100)")
     smoke.run()
@@ -472,7 +499,7 @@ def test_unlisted_columns_are_not_replicated(smoke):
     smoke.run()
     mssql("update dbo.PEOPLE set ssn = '000-00-0000' where person_id = 1")
     smoke.run()
-    assert target_columns("dbo__people") == ["person_id", "name", "change_op", "change_version", "_sling_loaded_at"]
+    assert target_columns("dbo__people") == ["person_id", "name", "change_op", "change_version"]
     # the row is still reported as changed, with the listed columns as they are
     assert pg("select person_id, name, change_op from landing.dbo__people") == [(1, "Ana", "U")]
 
@@ -498,10 +525,7 @@ def test_data_types_round_trip(smoke):
 
 
 def test_component_drop_in_with_change_tracking_and_plain_streams(smoke, monkeypatch, tmp_path):
-    """The component, from a defs.yaml + replication.yaml, with connections only in defs.yaml."""
-    import yaml
-    from dagster.components.testing import create_defs_folder_sandbox
-
+    """The shipped component type, with connections only in defs.yaml and a plain stream alongside."""
     monkeypatch.delenv("SMOKE_MSSQL")
     monkeypatch.delenv("SMOKE_PG")
     mssql("create table dbo.JOBS (id int not null primary key, col_a varchar(20))")
