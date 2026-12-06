@@ -16,6 +16,12 @@ Typical use:
     from sling_change_tracking import build_definitions, load_tables
 
     defs = build_definitions(load_tables("tables.yaml"), cron_schedule="0 * * * *")
+
+Or as a drop-in replacement for dagster_sling.SlingReplicationCollectionComponent, with
+`meta: {change_tracking: true}` on the Change Tracking streams of the replication.yaml:
+
+    type: sling_change_tracking.ChangeTrackingComponent
+    attributes: {connections: ..., replications: [{path: replication.yaml}]}
 """
 
 from .assets import (
@@ -25,7 +31,8 @@ from .assets import (
     change_tracking_assets,
     get_last_synced_version,
 )
-from .config import ChangeTrackedTable, change_tracked_table, load_tables
+from .component import ChangeTrackingComponent
+from .config import ChangeTrackedTable, change_tracked_table, load_tables, tables_from_config
 from .planning import FULL_REFRESH, FULL_RELOAD_TAG, INCREMENTAL, LoadPlan, plan_load
 from .source import CHANGE_OP_COLUMN, CHANGE_VERSION_COLUMN, ChangeTrackingVersions, SqlServerChangeTracking
 
@@ -37,6 +44,7 @@ __all__ = [
     "INCREMENTAL",
     "VERSION_KEY",
     "ChangeTrackedTable",
+    "ChangeTrackingComponent",
     "ChangeTrackingVersions",
     "LoadPlan",
     "SqlServerChangeTracking",
@@ -47,4 +55,5 @@ __all__ = [
     "get_last_synced_version",
     "load_tables",
     "plan_load",
+    "tables_from_config",
 ]

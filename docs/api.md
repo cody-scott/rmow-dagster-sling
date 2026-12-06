@@ -6,12 +6,39 @@ Everything listed here can be imported from `sling_change_tracking`.
 from sling_change_tracking import build_definitions, load_tables, change_tracked_table  # ...
 ```
 
+- [Component](#component): `ChangeTrackingComponent`
 - [Building definitions](#building-definitions): `build_definitions`, `change_tracking_assets`, `change_tracking_asset`
 - [Table specs](#table-specs): `load_tables`, `change_tracked_table`, `ChangeTrackedTable`
 - [The source](#the-source): `SqlServerChangeTracking`, `ChangeTrackingVersions`
 - [Planning](#planning): `plan_load`, `LoadPlan`, `get_last_synced_version`
 - [Constants](#constants)
 - [Command line](#command-line)
+
+## Component
+
+### `ChangeTrackingComponent`
+
+A drop-in replacement for `dagster_sling.SlingReplicationCollectionComponent`, registered as `sling_change_tracking.ChangeTrackingComponent`. It takes the same attributes (`connections`, `resource`, and `replications` with `path`, `op`, `translation`, `include_metadata`). Streams with `meta.change_tracking: true` are loaded from Change Tracking; other streams run through Sling as usual. Every stream gets its own op. See [Configuration](configuration.md#dagster-component).
+
+Methods you can override in a subclass:
+
+| Method | Purpose |
+| --- | --- |
+| `build_source() -> SqlServerChangeTracking` | The Change Tracking reader. Return a subclass to change the SQL, or a fake in tests. |
+| `execute_change_tracking(context, sling, replication, spec, source, replication_spec_model, translator)` | Runs one Change Tracking stream: plans the load, runs `sling.replicate`, and yields the `MaterializeResult`. The counterpart of dagster-sling's `execute`, which still runs plain streams. |
+
+```python
+from sling_change_tracking import ChangeTrackingComponent, SqlServerChangeTracking
+
+
+class MySource(SqlServerChangeTracking):
+    ...
+
+
+class MyComponent(ChangeTrackingComponent):
+    def build_source(self):
+        return MySource()
+```
 
 ## Building definitions
 
@@ -157,7 +184,7 @@ The `change_tracking_version` from the asset's latest materialization, or `None`
 
 ## Command line
 
-Neither command connects to anything; they only print SQL.
+Neither command connects to anything; they only print SQL. `CONFIG` is a `tables.yaml` or a `ChangeTrackingComponent` `defs.yaml`; for a `defs.yaml`, the Change Tracking streams of its replications are used.
 
 ### `python -m sling_change_tracking preview CONFIG [--table T] [--last-version N] [--current-version N]`
 

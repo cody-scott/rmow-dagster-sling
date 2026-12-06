@@ -5,7 +5,7 @@ from collections.abc import Sequence
 import dagster as dg
 
 from .config import ChangeTrackedTable
-from .planning import FULL_RELOAD_TAG, plan_load
+from .planning import FULL_RELOAD_TAG, LoadPlan, plan_load
 from .sling_runner import parse_rows_loaded, run_sling
 from .source import SqlServerChangeTracking
 
@@ -19,6 +19,37 @@ def get_last_synced_version(context: dg.AssetExecutionContext) -> int | None:
         return None
     value = entry.asset_materialization.metadata.get(VERSION_KEY)
     return int(value.value) if value is not None else None
+
+
+def plan_for_run(
+    context: dg.AssetExecutionContext,
+    spec: ChangeTrackedTable,
+    source: SqlServerChangeTracking,
+) -> tuple[LoadPlan, int, int | None]:
+    """Decide what this run loads: (plan, version syncing to, version last synced to).
+
+    Needs the source connection to be resolvable, since it asks SQL Server for versions.
+    """
+    versions = source.get_versions(spec)
+    last_version = get_last_synced_version(context)
+    full_reload = context.run.tags.get(FULL_RELOAD_TAG, "").lower() == "true"
+
+    plan = plan_load(spec, versions, last_version, full_reload, source)
+    context.log.info(
+        f"{spec.table}: mode={plan.mode}, last_version={last_version}, "
+        f"syncing to version {versions.current}"
+    )
+    context.log.debug(plan.sql)
+    return plan, versions.current, last_version
+
+
+def run_metadata(plan: LoadPlan, current_version: int, last_version: int | None) -> dict:
+    """Materialization metadata that records where this run synced to."""
+    return {
+        VERSION_KEY: current_version,
+        "change_tracking_mode": plan.mode,
+        "change_tracking_previous_version": last_version if last_version is not None else -1,
+    }
 
 
 def change_tracking_asset(
@@ -42,25 +73,14 @@ def change_tracking_asset(
         },
     )
     def _asset(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
-        versions = source.get_versions(spec)
-        last_version = get_last_synced_version(context)
-        full_reload = context.run.tags.get(FULL_RELOAD_TAG, "").lower() == "true"
-
-        plan = plan_load(spec, versions, last_version, full_reload, source)
-        context.log.info(
-            f"{spec.table}: mode={plan.mode}, last_version={last_version}, "
-            f"syncing to version {versions.current}"
-        )
-        context.log.debug(plan.sql)
+        plan, current_version, last_version = plan_for_run(context, spec, source)
 
         output = run_sling(spec, plan)  # raises if Sling fails, so the version is not advanced
         context.log.info(output[-4000:])
 
         return dg.MaterializeResult(
             metadata={
-                VERSION_KEY: versions.current,
-                "change_tracking_mode": plan.mode,
-                "change_tracking_previous_version": last_version if last_version is not None else -1,
+                **run_metadata(plan, current_version, last_version),
                 "rows_loaded": parse_rows_loaded(output),
             }
         )

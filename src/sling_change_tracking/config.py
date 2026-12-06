@@ -157,10 +157,23 @@ def load_tables(path: str | Path) -> list[ChangeTrackedTable]:
             asset_key: [snowflake, mysource, dbo, cases]   # optional override
     """
     data = yaml.safe_load(Path(path).read_text()) or {}
-    defaults = data.get("defaults") or {}
-    tables = data.get("tables") or []
+    return tables_from_config(data.get("defaults") or {}, data.get("tables") or [], where=str(path))
+
+
+def tables_from_config(
+    defaults: Mapping[str, Any],
+    tables: Sequence[Mapping[str, Any]],
+    *,
+    where: str = "config",
+) -> list[ChangeTrackedTable]:
+    """Build table specs from a `defaults` mapping and a list of table entries.
+
+    Each entry is merged over `defaults` (the entry wins) and passed to change_tracked_table.
+    This is what load_tables does with a YAML file, and what ChangeTrackingComponent does
+    with its `defaults` and `tables` attributes.
+    """
     if not tables:
-        raise ValueError(f"{path}: no tables listed")
+        raise ValueError(f"{where}: no tables listed")
 
     specs = []
     for entry in tables:
@@ -175,10 +188,10 @@ def load_tables(path: str | Path) -> list[ChangeTrackedTable]:
                 )
             )
         except (KeyError, TypeError, ValueError) as error:
-            raise ValueError(f"{path}: bad entry {entry.get('table', entry)!r}: {error}") from error
+            raise ValueError(f"{where}: bad entry {entry.get('table', entry)!r}: {error}") from error
 
     keys = [spec.asset_key for spec in specs]
     duplicates = {key.to_user_string() for key in keys if keys.count(key) > 1}
     if duplicates:
-        raise ValueError(f"{path}: duplicate asset keys {sorted(duplicates)}")
+        raise ValueError(f"{where}: duplicate asset keys {sorted(duplicates)}")
     return specs

@@ -68,13 +68,43 @@ defs = build_definitions(load_tables("tables.yaml"), cron_schedule="0 * * * *")
 
 **5. Run it**: `dagster dev -f definitions.py`, then materialize `snowflake/dispatch/dbo/jobs`. The first run copies the whole table. Every run after that merges only what changed.
 
+## As a Dagster component
+
+If you already use dagster-sling's `SlingReplicationCollectionComponent`, change its `type:` and mark the Change Tracking streams in `replication.yaml`. Nothing else changes:
+
+```yaml
+# defs/dispatch/defs.yaml
+type: sling_change_tracking.ChangeTrackingComponent   # was dagster_sling.SlingReplicationCollectionComponent
+attributes:
+  connections: {...}                                  # as before
+  replications:
+    - path: replication.yaml
+```
+
+```yaml
+# defs/dispatch/replication.yaml
+source: MSSQL_DISPATCH
+target: SNOWFLAKE_RAW
+defaults:
+  object: raw_dispatch.{stream_schema}__{stream_table}
+streams:
+  dbo.JOBS:
+    primary_key: [id, job_date]
+    select: [id, job_date, customer_id, status, amount]
+    meta: {change_tracking: true}                     # loaded from Change Tracking
+  dbo.STATUS_CODES:
+    mode: full-refresh                                # a plain Sling stream
+```
+
+Every stream becomes its own op and asset, so streams run in parallel. See [Configuration](docs/configuration.md#dagster-component) and [`examples/component/`](examples/component/).
+
 ## Documentation
 
 | Guide | What's in it |
 | --- | --- |
 | [Getting started](docs/getting-started.md) | A full walkthrough, from enabling Change Tracking to the first incremental run, with the output you should see at each step |
 | [How it works](docs/how-it-works.md) | How each run decides what to load, what lands in the target, and what each kind of source change looks like there |
-| [Configuration](docs/configuration.md) | Every setting, in YAML and Python, with examples |
+| [Configuration](docs/configuration.md) | The Dagster component, and every setting in YAML and Python, with examples |
 | [Using the data downstream](docs/downstream.md) | Querying the raw tables, handling soft deletes, dbt sources and incremental models |
 | [Operations](docs/operations.md) | Full reloads, retention, adding tables, concurrency, monitoring, and troubleshooting by error message |
 | [Recipes](docs/recipes.md) | Several source databases, different schedules per table, a full-reload job, extra columns, other targets |
@@ -87,4 +117,4 @@ defs = build_definitions(load_tables("tables.yaml"), cron_schedule="0 * * * *")
 pip install git+https://github.com/cody-scott/sling-change-tracking.git
 ```
 
-Needs Python 3.10+, Dagster 1.10+ and Sling 1.6+. The `sling` Python package downloads the Sling binary on first use.
+Needs Python 3.11+, Dagster 1.10+, dagster-sling and Sling 1.6+. The `sling` Python package downloads the Sling binary on first use.
