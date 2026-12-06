@@ -421,7 +421,7 @@ def test_full_lifecycle(two_tables):
     # 1. first run: snapshot of both tables
     assert env.run().success
     assert env.md("jobs", "change_tracking_mode") == "full-refresh"
-    assert env.md("jobs", VERSION_KEY) == 3 and env.md("jobs", "rows_loaded") == 3
+    assert env.md("jobs", VERSION_KEY) == 3
     assert env.target("select count(*) from dbo__cases") == [(1,)]
 
     # 2. a year-old late row and an update arrive: merged on the composite key, no duplicates
@@ -430,14 +430,14 @@ def test_full_lifecycle(two_tables):
     env.source.commit()
     assert env.run().success
     assert env.md("jobs", "change_tracking_mode") == "incremental"
-    assert env.md("jobs", VERSION_KEY) == 5 and env.md("jobs", "rows_loaded") == 2
+    assert env.md("jobs", VERSION_KEY) == 5
     assert env.target("select id, col_a from dbo__jobs order by id") == [
         (1, "a"), (2, "b2"), (3, "c"), (4, "late"),
     ]
 
     # 3. no changes: still succeeds, version unchanged
     assert env.run().success
-    assert env.md("jobs", VERSION_KEY) == 5 and env.md("jobs", "rows_loaded") == 0
+    assert env.md("jobs", VERSION_KEY) == 5
 
     # 4. retention exceeded on one table: that table fails, the other still loads
     env.source.execute("update change_tracking_meta set min_valid = 99 where tbl = 'jobs'")
@@ -531,10 +531,10 @@ def test_select_excluding_an_unknown_column_fails_the_run_listing_the_columns(tm
     assert "Available columns: ID, job_date, col_a, notes" in message
 
 
-def test_command_line_preview_uses_a_placeholder_when_columns_are_read_at_run_time(
+def test_command_line_dba_setup_prints_grants_for_change_tracking_streams_only(
     tmp_path, monkeypatch, capsys
 ):
-    from sling_change_tracking.__main__ import PLACEHOLDER_COLUMN, main
+    from sling_change_tracking.__main__ import main
 
     (tmp_path / "replication.yaml").write_text(textwrap.dedent("""
         source: SRC
@@ -542,42 +542,27 @@ def test_command_line_preview_uses_a_placeholder_when_columns_are_read_at_run_ti
         streams:
           dbo.CASES:
             primary_key: [case_id]
-            select: [-notes, -attachment]
             meta: {change_tracking: true}
+          dbo.CODES:
+            mode: full-refresh
     """))
     (tmp_path / "defs.yaml").write_text(yaml.safe_dump({
         "type": CHANGE_TRACKING_TYPE,
         "attributes": {"replications": [{"path": "replication.yaml"}]},
     }))
-    monkeypatch.setattr("sys.argv", ["prog", "preview", str(tmp_path / "defs.yaml")])
+    monkeypatch.setattr("sys.argv", ["prog", "dba-setup", str(tmp_path / "defs.yaml"), "--user", "svc"])
     main()
     out = capsys.readouterr().out
-    assert "every column, except notes, attachment, read from INFORMATION_SCHEMA at run time" in out
-    assert f"t.[{PLACEHOLDER_COLUMN}]" in out
+    assert "ALTER TABLE [dbo].[CASES] ENABLE CHANGE_TRACKING;" in out
+    assert "GRANT VIEW CHANGE TRACKING ON [dbo].[CASES] TO [svc];" in out
+    assert "CODES" not in out
 
 
-def test_command_line_rejects_a_tables_yaml(tmp_path, monkeypatch, capsys):
+def test_command_line_rejects_a_file_that_is_not_a_defs_yaml(tmp_path, monkeypatch, capsys):
     from sling_change_tracking.__main__ import main
 
     (tmp_path / "tables.yaml").write_text("defaults: {source_conn: SRC}\ntables: [{table: dbo.JOBS}]\n")
-    monkeypatch.setattr("sys.argv", ["prog", "preview", str(tmp_path / "tables.yaml")])
+    monkeypatch.setattr("sys.argv", ["prog", "dba-setup", str(tmp_path / "tables.yaml"), "--user", "svc"])
     with pytest.raises(SystemExit):
         main()
-    err = capsys.readouterr().err
-    assert "not a component defs.yaml" in err
-    assert "docs/configuration.md" in err
-
-
-def test_command_line_preview_fills_in_the_object_placeholders(tmp_path, monkeypatch, capsys):
-    from sling_change_tracking.__main__ import main
-
-    (tmp_path / "replication.yaml").write_text(textwrap.dedent(TWO_TABLE_REPLICATION))
-    (tmp_path / "defs.yaml").write_text(yaml.safe_dump({
-        "type": CHANGE_TRACKING_TYPE,
-        "attributes": {"replications": [{"path": "replication.yaml"}]},
-    }))
-    monkeypatch.setattr("sys.argv", ["prog", "preview", str(tmp_path / "defs.yaml"), "--table", "dbo.cases"])
-    main()
-    out = capsys.readouterr().out
-    assert out.startswith("-- ===== dbo.CASES -> main.dbo__CASES\n")
-    assert "dbo.JOBS" not in out
+    assert "not a component defs.yaml" in capsys.readouterr().err

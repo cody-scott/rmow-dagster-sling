@@ -26,14 +26,16 @@ flowchart LR
     first -- yes --> snap["<b>Snapshot</b><br/>full-refresh"]
     first -- no --> ret{"Last synced ≥<br/>oldest kept?"}
     ret -- no --> failRet[["Fail: retention<br/>exceeded,<br/>run a full reload"]]
-    ret -- yes --> inc["<b>Changes</b> since<br/>last synced<br/>incremental merge"]
+    ret -- yes --> back{"Last synced ≤<br/>current?"}
+    back -- no --> failBack[["Fail: source restored<br/>or failed over,<br/>run a full reload"]]
+    back -- yes --> inc["<b>Changes</b> since<br/>last synced<br/>incremental merge"]
     snap --> sling{"Sling<br/>OK?"}
     inc --> sling
     sling -- yes --> record(["Record new<br/>version"])
     sling -- no --> keep(["Fail, version<br/>unchanged:<br/>next run retries"])
     classDef fail fill:#fde2e1,stroke:#c0392b,color:#222
     classDef ok fill:#e3f4e1,stroke:#2e7d32,color:#222
-    class failCT,failCols,failRet,keep fail
+    class failCT,failCols,failRet,failBack,keep fail
     class record ok
 ```
 
@@ -73,8 +75,8 @@ sequenceDiagram
     L->>S: select … from CHANGETABLE(CHANGES dbo.JOBS, 120)<br/>left join dbo.JOBS … where version ≤ 123
     S-->>L: 3 changed rows (I, U, D)
     L->>T: merge into raw_dispatch.dbo__jobs on primary key
-    L-->>D: log: inserted 3 rows
-    Note over D: materialization metadata:<br/>change_tracking_version = 123, rows_loaded = 3
+    L-->>D: stream finished
+    Note over D: materialization metadata:<br/>change_tracking_version = 123
 ```
 
 ## Which columns are read
@@ -97,7 +99,7 @@ Then it:
 
 The resolved list is logged at debug level, along with the SQL. It's read on every run and never stored, so a column added to or dropped from the source simply shows up, or stops showing up, in the next run's SQL. Sling adds new columns to the target. Dropped ones stay there and are null in new rows. See [Schema drift](configuration.md#schema-drift).
 
-Dagster never queries SQL Server when it loads the definitions, so a code location still loads when SQL Server is down. `python -m sling_change_tracking preview` doesn't connect either: it prints a placeholder column for streams whose columns are read at run time.
+Dagster never queries SQL Server when it loads the definitions, so a code location still loads when SQL Server is down.
 
 ## What lands in the target
 
@@ -131,7 +133,7 @@ Every case below runs against a real SQL Server in the [smoke tests](development
 | changes a primary key value | `D` for the old key **and** `I` for the new key | Change Tracking treats it as delete + insert |
 | inserts a row with an old business date | `I`, with its values | The reason to use Change Tracking at all |
 | changes a column that isn't in `select` | `U`, with the listed columns unchanged | The row is touched, but no listed value changed |
-| makes no changes | nothing | The run succeeds, `rows_loaded = 0`, and the version stays the same |
+| makes no changes | nothing | The run succeeds, writes nothing, and the version stays the same |
 
 ### A row's `change_op` over time
 
@@ -176,8 +178,9 @@ A full reload rebuilds the table from the source, so it removes the soft-deleted
 | --- | --- | --- |
 | Sling fails (network, permissions, a renamed column) | The run fails. The version isn't advanced. | Fix the cause, then re-run. The same changes are retried. |
 | Runs stopped for longer than the retention period | That table's run fails with *"older than the oldest retained version"*. Other tables still load. | Run with `change_tracking/full_reload=true`. |
+| The source is restored from a backup or failed over, so its version went backwards | The run fails with *"newer than the source's current version"* | Check the connection, then run with `change_tracking/full_reload=true`. See [Operations](operations.md#source-restored-or-failed-over). |
 | Change Tracking isn't enabled on the table, or the user can't see it | The run fails with *"Change Tracking is not enabled on …"* | See [troubleshooting](operations.md#troubleshooting). |
-| The target table is dropped | The next incremental run recreates it, but with **only the new changes** | Run with `change_tracking/full_reload=true`. |
+| The target table is dropped or recreated | The next incremental run succeeds, but the table holds **only the new changes**. Nothing detects this. | Run with `change_tracking/full_reload=true`. |
 | The source table is empty | The first run succeeds with 0 rows. Sling creates no target table yet. | Nothing. The table appears with the first change. |
 
 ## Why not a "modified date" column?

@@ -1,22 +1,15 @@
 import dagster as dg
 import pytest
 
-from sling_change_tracking import (
-    FULL_REFRESH,
-    INCREMENTAL,
-    ChangeTrackedTable,
-    ChangeTrackingVersions,
-    SqlServerChangeTracking,
-    plan_load,
-)
+from sling_change_tracking import ChangeTrackedTable, ChangeTrackingVersions, SqlServerChangeTracking
+from sling_change_tracking.planning import FULL_REFRESH, INCREMENTAL, plan_load
 from sling_change_tracking.assets import resolve_columns
 from sling_change_tracking.config import parse_select
 
 
 def table(name, primary_key, columns):
     return ChangeTrackedTable(
-        table=name, primary_key=primary_key, columns=columns, source_conn="SRC", target_conn="TGT",
-        target_object="raw.x", asset_key=dg.AssetKey("x"),
+        table=name, primary_key=primary_key, columns=columns, source_conn="SRC"
     )
 
 
@@ -82,8 +75,21 @@ def test_plan_past_retention_fails():
         plan_load(SPEC, ChangeTrackingVersions(current=120, min_valid=101), 100, False, SOURCE)
 
 
-def test_spec_pool_is_one_per_table():
-    assert SPEC.pool == "change_tracking_dbo_jobs"
+def test_plan_fails_when_the_source_version_went_backwards():
+    # e.g. the database was restored from a backup taken before the last sync
+    with pytest.raises(dg.Failure, match="newer than the source's current version 90") as error:
+        plan_load(SPEC, ChangeTrackingVersions(current=90, min_valid=50), 100, False, SOURCE)
+    assert "change_tracking/full_reload=true" in str(error.value)
+
+
+def test_plan_full_reload_recovers_from_a_source_version_that_went_backwards():
+    plan = plan_load(SPEC, ChangeTrackingVersions(current=90, min_valid=50), 100, True, SOURCE)
+    assert plan.mode == FULL_REFRESH
+
+
+def test_plan_with_no_changes_since_the_last_run_is_incremental():
+    plan = plan_load(SPEC, ChangeTrackingVersions(current=100, min_valid=50), 100, False, SOURCE)
+    assert plan.mode == INCREMENTAL
 
 
 @pytest.mark.parametrize(
@@ -93,7 +99,6 @@ def test_spec_pool_is_one_per_table():
         ("dbo.JOBS;drop", ["id"], [], "table name"),
         ("dbo.JOBS", [], [], "at least one column"),
         ("dbo.JOBS", ["id"], ["bad col"], "column"),
-        ("dbo.JOBS", ["id"], ["id"], "repeat primary key"),
     ],
 )
 def test_spec_rejects_bad_input(name, pk, columns, message):
@@ -139,7 +144,7 @@ def test_parse_select_rejects_bad_forms_and_names_the_stream(select, message):
 def unresolved(exclude=()):
     return ChangeTrackedTable(
         table="dbo.JOBS", primary_key=["id", "job_date"], columns=None, exclude=exclude,
-        source_conn="SRC", target_conn="TGT", target_object="raw.x", asset_key=dg.AssetKey("x"),
+        source_conn="SRC",
     )
 
 
@@ -180,11 +185,6 @@ def test_resolve_column_with_unsupported_characters_says_how_to_leave_it_out():
 def test_excluding_a_key_column_is_rejected():
     with pytest.raises(ValueError, match="excludes primary key columns \\['ID'\\]"):
         unresolved(exclude=["ID"])
-
-
-def test_include_list_overlapping_the_key_is_rejected_case_insensitively():
-    with pytest.raises(ValueError, match="repeat primary key"):
-        table("dbo.JOBS", ["id"], ["ID"])
 
 
 def test_sql_needs_resolved_columns():

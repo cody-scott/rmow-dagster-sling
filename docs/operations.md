@@ -3,6 +3,8 @@
 - [Checking what a table last synced](#checking-what-a-table-last-synced)
 - [Full reload](#full-reload)
 - [Retention exceeded](#retention-exceeded)
+- [Source restored or failed over](#source-restored-or-failed-over)
+- [Target table recreated](#target-table-recreated)
 - [Adding a table](#adding-a-table)
 - [Adding or removing a column](#adding-or-removing-a-column)
 - [Removing a table](#removing-a-table)
@@ -20,7 +22,8 @@ Every successful run records this metadata on the asset's materialization. You c
 | `change_tracking_version` | `48211` | The version this run synced up to. The next run starts after it. |
 | `change_tracking_previous_version` | `48190` | Where this run started. `-1` means it was a first run. |
 | `change_tracking_mode` | `incremental` | `incremental`, or `full-refresh` for a snapshot. |
-| `rows_loaded` | `21` | Rows Sling wrote. `-1` if it couldn't be read from Sling's log. |
+
+With `include_metadata: [row_count]` on the replication, dagster-sling also records `dagster/row_count`, the target table's row count after the run.
 
 The run log also has a line per table:
 
@@ -51,7 +54,8 @@ SELECT CHANGE_TRACKING_CURRENT_VERSION()                              AS current
 A full reload rebuilds the target table from a fresh snapshot. Use it when:
 
 - the run failed because retention was exceeded;
-- the target table was dropped, truncated or edited by hand;
+- the run failed because the source's version went backwards (a restore or failover);
+- the target table was dropped, truncated, recreated or edited by hand;
 - you want to clear out soft-deleted rows;
 - you changed `select` and want the existing rows filled in too.
 
@@ -91,6 +95,29 @@ Only that stream's op fails; the others load as usual. To recover, run a [full r
 
 The same failure appears if someone disables and re-enables Change Tracking on the table after changes were made, because that also throws away its history.
 
+Nothing can detect changes cleaned up between a run's retention check and its change query, which run on separate connections. That only matters when a table's last sync is right at the retention edge, after an outage about as long as `CHANGE_RETENTION`. Keep retention well above the longest outage you expect (see [Choosing a schedule and retention](#choosing-a-schedule-and-retention)).
+
+## Source restored or failed over
+
+If the source database is restored from a backup, failed over to a replica that's behind, or the connection is pointed at another server, SQL Server's current version can be lower than the version Dagster last recorded. The changes since then can't be trusted, and the target may hold rows the source no longer has, so the run stops:
+
+```text
+dbo.JOBS: last synced CT version 48211 is newer than the source's current version 47950.
+The database was probably restored from a backup, failed over, or the connection points at
+another server, so the target may no longer match the source. Re-run with tag
+change_tracking/full_reload=true to reload the table.
+```
+
+Check that the connection points at the right server, then run a [full reload](#full-reload).
+
+This only catches the case where the version went backwards. A restore to a point whose version has since moved past the recorded one can't be told apart from normal progress, so after any restore or failover, run a full reload of the affected tables.
+
+## Target table recreated
+
+The last synced version lives in Dagster, not in the target. If the target table is dropped, truncated, or `object` is pointed at a new table, the next run is still incremental: Sling creates the table holding only the changes since the last run, and the run succeeds. Nothing flags it.
+
+Whenever you recreate or repoint a target, run a [full reload](#full-reload) of that stream.
+
 ## Adding a table
 
 1. Add it as a stream in `replication.yaml`:
@@ -108,8 +135,7 @@ The same failure appears if someone disables and re-enables Change Tracking on t
    python -m sling_change_tracking dba-setup defs/dispatch/defs.yaml --user svc_sling
    ```
 
-3. Check its SQL: `python -m sling_change_tracking preview defs/dispatch/defs.yaml --table dbo.INVOICES`
-4. Deploy. Its first run is a snapshot.
+3. Deploy. Its first run is a snapshot. The SQL it ran is in the run's debug logs.
 
 ## Adding or removing a column
 
@@ -141,6 +167,7 @@ ALTER TABLE [dbo].[OLD_TABLE] DISABLE CHANGE_TRACKING;
 ## Choosing a schedule and retention
 
 - **Run often compared with retention.** With hourly runs and 14 days' retention, a broken pipeline can stay down for nearly two weeks without needing a full reload.
+- **Keep retention well above your longest expected outage.** A table that resumes right at the retention edge can lose changes that are cleaned up during the run (see [Retention exceeded](#retention-exceeded)). Leave days of margin, not hours.
 - **Longer retention costs little.** The history lives in internal tables that grow with the number of changes, not the size of the table. 7 to 14 days is common.
 - **Runs are cheap when nothing changed.** A run with no changes reads two version numbers, runs one empty query, and writes nothing.
 
@@ -150,19 +177,20 @@ The schedule lives beside the component (see [Configuration](configuration.md#sc
 
 Two incremental runs of the same table at once are harmless: both merge the same changes. What you want to avoid is an incremental run overlapping a full reload.
 
-Each Change Tracking op is in its own Dagster concurrency pool, `change_tracking_{schema}_{table}`, unless the replication's `op.pool` sets one. Limit a pool to one run at a time:
-
-```bash
-dagster instance concurrency set change_tracking_dbo_jobs 1
-```
-
-Or set a default limit for every pool in `dagster.yaml`:
+To prevent that, put the ops in a [concurrency pool](https://docs.dagster.io/guides/operate/managing-concurrency) with the replication's `op.pool`, as in dagster-sling, and limit it:
 
 ```yaml
-concurrency:
-  pools:
-    default_limit: 1
+# defs.yaml
+replications:
+  - path: replication.yaml
+    op: {pool: dispatch_sling}
 ```
+
+```bash
+dagster instance concurrency set dispatch_sling 1
+```
+
+A pool applies to every stream of the replication, so a limit of 1 also runs that replication's streams one at a time. Leave pools out if overlapping runs aren't a concern.
 
 ## Monitoring
 
@@ -210,6 +238,7 @@ flowchart TD
     on -- no --> enable["DBA: ALTER TABLE …<br/>ENABLE CHANGE_TRACKING"]
     on -- yes --> grant["DBA: GRANT VIEW<br/>CHANGE TRACKING"]
     msg -- "older than the oldest<br/>retained version" --> reload["Run a full reload"]
+    msg -- "newer than the source's<br/>current version" --> reload
     msg -- "Invalid column name" --> cols["Fix select / primary_key<br/>in replication.yaml, deploy"]
     msg -- "… not in the table.<br/>Available columns: …" --> cols
     msg -- "no columns found" --> grant
@@ -248,6 +277,10 @@ SQL Server returned no version for the table. Check these in order:
 
 See [Retention exceeded](#retention-exceeded).
 
+### `last synced CT version … is newer than the source's current version …`
+
+See [Source restored or failed over](#source-restored-or-failed-over).
+
 ### `Invalid column name 'x'` from SQL Server
 
 A column listed in `select` doesn't exist in the source, perhaps because it was renamed. Fix the stream in `replication.yaml`. No changes are lost, because the version wasn't advanced.
@@ -278,11 +311,7 @@ The source table was empty. Sling doesn't create a table for an empty stream. Th
 
 ### The target only has a handful of rows
 
-It was probably dropped or truncated, and the incremental runs since then only merged the new changes. Run a [full reload](#full-reload).
-
-### `rows_loaded` is `-1`
-
-The run worked, but the row count couldn't be found in Sling's log, perhaps because a Sling version changed its wording. The data is fine; the count is only for display.
+It was probably dropped, truncated or recreated, and the incremental runs since then only merged the new changes. See [Target table recreated](#target-table-recreated).
 
 ### `Could not download sling binary`
 

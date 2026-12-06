@@ -29,6 +29,9 @@ def plan_load(
     - first run, or a full reload was requested  -> snapshot the whole table
     - last version still within CT retention     -> changes since the last version
     - last version older than CT retention       -> fail: changes may have been lost
+    - last version newer than the source's       -> fail: the source was restored, failed over
+                                                    or repointed, so the target may hold rows
+                                                    the source no longer has
     """
     if last_version is None or full_reload:
         return LoadPlan(FULL_REFRESH, source.snapshot_sql(spec, versions.current))
@@ -38,6 +41,14 @@ def plan_load(
             f"{spec.table}: last synced CT version {last_version} is older than the oldest "
             f"retained version {versions.min_valid}, so changes may have been lost. "
             f"Re-run with tag {FULL_RELOAD_TAG}=true to reload the table."
+        )
+
+    if last_version > versions.current:
+        raise dg.Failure(
+            f"{spec.table}: last synced CT version {last_version} is newer than the source's "
+            f"current version {versions.current}. The database was probably restored from a backup, "
+            "failed over, or the connection points at another server, so the target may no longer "
+            f"match the source. Re-run with tag {FULL_RELOAD_TAG}=true to reload the table."
         )
 
     return LoadPlan(INCREMENTAL, source.changes_sql(spec, last_version, versions.current))

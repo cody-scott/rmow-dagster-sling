@@ -9,6 +9,7 @@ How a run works, per table:
          - first run, or run tagged change_tracking/full_reload=true  -> full snapshot   (Sling full-refresh)
          - previous version still within CT retention   -> changes since it (Sling incremental merge)
          - previous version older than CT retention     -> fail; a full reload is needed
+         - previous version newer than the source's     -> fail; a full reload is needed
     4. Run Sling and record the new version on the materialization.
 
 Use it as a drop-in replacement for dagster_sling.SlingReplicationCollectionComponent, with
@@ -27,24 +28,21 @@ Use it as a drop-in replacement for dagster_sling.SlingReplicationCollectionComp
 Every stream is its own op and asset. Streams without the flag run as plain Sling.
 """
 
-from .assets import VERSION_KEY, get_last_synced_version
+from .assets import VERSION_KEY
 from .component import ChangeTrackingComponent
 from .config import ChangeTrackedTable
-from .planning import FULL_REFRESH, FULL_RELOAD_TAG, INCREMENTAL, LoadPlan, plan_load
+from .planning import FULL_RELOAD_TAG
 from .source import CHANGE_OP_COLUMN, CHANGE_VERSION_COLUMN, ChangeTrackingVersions, SqlServerChangeTracking
 
+# The component is the interface. SqlServerChangeTracking (with the ChangeTrackedTable and
+# ChangeTrackingVersions types its methods take and return) is exported for subclassing.
 __all__ = [
     "CHANGE_OP_COLUMN",
     "CHANGE_VERSION_COLUMN",
-    "FULL_REFRESH",
     "FULL_RELOAD_TAG",
-    "INCREMENTAL",
     "VERSION_KEY",
     "ChangeTrackedTable",
     "ChangeTrackingComponent",
     "ChangeTrackingVersions",
-    "LoadPlan",
     "SqlServerChangeTracking",
-    "get_last_synced_version",
-    "plan_load",
 ]
