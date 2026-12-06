@@ -8,22 +8,30 @@ Each table is a Dagster asset. When it materializes:
    - `CHANGE_TRACKING_CURRENT_VERSION()`: the latest committed change in the database.
    - `CHANGE_TRACKING_MIN_VALID_VERSION(table)`: the oldest version still kept for this table.
 2. **Find where the last run stopped.** The previous run's version is stored as `change_tracking_version` in the asset's latest materialization metadata. There's no state table to manage, and you can see the value in the Dagster UI.
-3. **Decide what to load:**
-
-   ```text
-   no previous version, or run tag change_tracking/full_reload=true
-       └─► snapshot the whole table                       Sling mode: full-refresh
-
-   previous version >= oldest kept version
-       └─► changes after previous, up to current          Sling mode: incremental (merge on primary key)
-
-   previous version <  oldest kept version
-       └─► fail: changes may have been cleaned up; a full reload is needed
-   ```
-
+3. **Decide what to load**: a snapshot, the changes since the last run, or a failure (see the flowchart below).
 4. **Run Sling**, then record the version captured in step 1 as the new `change_tracking_version`.
 
 If Sling fails, nothing is recorded. The version stays where it was, and the next run retries the same changes. Merging the same change twice gives the same result, so retries are safe.
+
+```mermaid
+flowchart LR
+    start(["Asset<br/>materializes"]) --> versions["Read current and<br/>oldest kept version<br/>from SQL Server"]
+    versions --> enabled{"Readable?"}
+    enabled -- no --> failCT[["Fail: Change Tracking<br/>not enabled, no permission,<br/>or wrong database"]]
+    enabled -- yes --> first{"First run, or<br/>full_reload tag?"}
+    first -- yes --> snap["<b>Snapshot</b><br/>full-refresh"]
+    first -- no --> ret{"Last synced ≥<br/>oldest kept?"}
+    ret -- no --> failRet[["Fail: retention<br/>exceeded,<br/>run a full reload"]]
+    ret -- yes --> inc["<b>Changes</b> since<br/>last synced<br/>incremental merge"]
+    snap --> sling{"Sling<br/>OK?"}
+    inc --> sling
+    sling -- yes --> record(["Record new<br/>version"])
+    sling -- no --> keep(["Fail, version<br/>unchanged:<br/>next run retries"])
+    classDef fail fill:#fde2e1,stroke:#c0392b,color:#222
+    classDef ok fill:#e3f4e1,stroke:#2e7d32,color:#222
+    class failCT,failRet,keep fail
+    class record ok
+```
 
 ## Versions in a timeline
 
@@ -40,6 +48,28 @@ run 3      │          │          │          ├─────────
 Each run reads changes **up to the version it captured at the start**. Anything committed while the run is in progress is newer than that version, so the next run picks it up. Nothing falls through the gap.
 
 A snapshot reads the table as it is when the query runs. That can include a few changes committed just after the version was captured. Those changes are still newer than the recorded version, so the next run merges them again, which is harmless. The smoke tests check both of these cases.
+
+## One incremental run, end to end
+
+What a run sends to each system. Here the table last synced to version 120, and three changes have been committed since:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant D as Dagster asset
+    participant S as SQL Server
+    participant L as Sling
+    participant T as Snowflake
+    D->>S: CHANGE_TRACKING_CURRENT_VERSION()<br/>CHANGE_TRACKING_MIN_VALID_VERSION(dbo.JOBS)
+    S-->>D: current = 123, oldest kept = 50
+    Note over D: last synced = 120 (latest materialization)<br/>120 ≥ 50, so load changes 121..123
+    D->>L: run stream: mode incremental,<br/>primary key [id, job_date], changes SQL
+    L->>S: select … from CHANGETABLE(CHANGES dbo.JOBS, 120)<br/>left join dbo.JOBS … where version ≤ 123
+    S-->>L: 3 changed rows (I, U, D)
+    L->>T: merge into raw_dispatch.dbo__jobs on primary key
+    L-->>D: log: inserted 3 rows
+    Note over D: materialization metadata:<br/>change_tracking_version = 123, rows_loaded = 3
+```
 
 ## What lands in the target
 
@@ -74,6 +104,27 @@ Every case below runs against a real SQL Server in the [smoke tests](development
 | inserts a row with an old business date | `I`, with its values | The reason to use Change Tracking at all |
 | changes a column that isn't in `columns` | `U`, with the listed columns unchanged | The row is touched, but no listed value changed |
 | makes no changes | nothing | The run succeeds, `rows_loaded = 0`, and the version stays the same |
+
+### A row's `change_op` over time
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    state "I · inserted" as I
+    state "U · updated" as U
+    state "D · deleted (soft)" as D
+    [*] --> I: snapshot or insert
+    [*] --> D: insert + delete between runs
+    I --> U: update
+    U --> U: update
+    I --> D: delete
+    U --> D: delete
+    D --> U: same key re-inserted
+    U --> I: full reload
+    D --> [*]: full reload removes it
+```
+
+A full reload rebuilds the table from a snapshot, so every live row becomes `I` again and soft-deleted rows disappear.
 
 ### Soft deletes
 

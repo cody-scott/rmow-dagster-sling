@@ -197,6 +197,26 @@ Dagster shows each asset's freshness in the UI, and you can alert on it. This us
 
 ## Troubleshooting
 
+Find the error message, then follow it to the fix. The sections below explain each one.
+
+```mermaid
+flowchart TD
+    fail(["A table's run failed"]) --> msg{"What does<br/>the error say?"}
+    msg -- "Change Tracking is not enabled" --> url{"Database in<br/>?database= ?"}
+    url -- no --> fixurl["Move the database<br/>into ?database="]
+    url -- yes --> on{"Table listed in<br/>sys.change_tracking_tables?"}
+    on -- no --> enable["DBA: ALTER TABLE …<br/>ENABLE CHANGE_TRACKING"]
+    on -- yes --> grant["DBA: GRANT VIEW<br/>CHANGE TRACKING"]
+    msg -- "older than the oldest<br/>retained version" --> reload["Run a full reload"]
+    msg -- "Invalid column name" --> cols["Fix columns / primary_key<br/>in the config, deploy"]
+    msg -- "SELECT permission<br/>was denied" --> sel["DBA: GRANT SELECT"]
+    msg -- "Could not download<br/>sling binary" --> bin["Install Sling,<br/>set SLING_BINARY"]
+    fixurl & enable & grant & cols & sel & bin --> rerun(["Re-run. Nothing is lost:<br/>the version wasn't advanced"])
+    reload --> resume(["Incremental runs resume"])
+    classDef done fill:#e3f4e1,stroke:#2e7d32,color:#222
+    class rerun,resume done
+```
+
 ### `Change Tracking is not enabled on dbo.JOBS, or the Sling user lacks VIEW CHANGE TRACKING permission, or the connection URL points at the wrong database`
 
 SQL Server returned no version for the table. Check these in order:

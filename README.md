@@ -4,15 +4,24 @@ Replicate SQL Server **Change Tracking** tables to Snowflake (or any other [Slin
 
 Use it for tables that have a primary key but no reliable "last modified" column. Change Tracking records every insert, update and delete, so rows that arrive late are picked up on the next run, even a year late with an old business date. Deletes come through too.
 
-```text
-SQL Server                          Dagster asset per table                 Snowflake
-┌──────────────┐  first run    ┌───────────────────────────┐          ┌─────────────────────────┐
-│ dbo.JOBS     │ ────────────► │ snapshot  (full-refresh)  │ ───────► │ raw_dispatch.dbo__jobs  │
-│ + Change     │  later runs   │ changes since last run    │  Sling   │  + change_op            │
-│   Tracking   │ ────────────► │ (incremental merge on PK) │ ───────► │  + change_version       │
-└──────────────┘               └───────────────────────────┘          │  + _sling_loaded_at     │
-                                 last synced version kept             └─────────────────────────┘
-                                 in materialization metadata
+```mermaid
+flowchart LR
+    subgraph sqlserver["SQL Server"]
+        jobs[("dbo.JOBS")]
+        ct["Change Tracking<br/>keys + versions of changed rows"]
+        jobs -.- ct
+    end
+    subgraph dagster["Dagster"]
+        sched(["Schedule, e.g. hourly"]) --> asset["Asset per table<br/>snowflake/dispatch/dbo/jobs<br/><i>last synced version kept in metadata</i>"]
+    end
+    subgraph snowflake["Snowflake"]
+        raw[("raw_dispatch.dbo__jobs<br/>+ change_op, change_version,<br/>_sling_loaded_at")]
+        dbt["dbt models<br/>filter out deletes"]
+        raw --> dbt
+    end
+    asset -- "1 . read versions" --> ct
+    asset -- "2 . Sling reads snapshot<br/>or changes" --> jobs
+    asset -- "3 . Sling merges<br/>on primary key" --> raw
 ```
 
 ## Quickstart
