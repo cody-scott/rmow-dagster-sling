@@ -64,12 +64,15 @@ A frozen dataclass: what the component builds for each Change Tracking stream, a
 | --- | --- | --- |
 | `table` | `str` | The stream name, `schema.table` |
 | `primary_key` | `tuple[str, ...]` | `primary_key` |
-| `columns` | `tuple[str, ...]` | `select`, without the key columns |
+| `columns` | `tuple[str, ...] \| None` | `select`, without the key columns. `None` when `select` doesn't list the columns, so they're read from the table on each run. |
 | `source_conn`, `target_conn` | `str` | The replication's `source` and `target` |
 | `target_object` | `str` | `object`, with `{stream_schema}`, `{stream_table}` and `{stream_name}` filled in |
 | `asset_key` | `dg.AssetKey` | The asset's key |
+| `exclude` | `tuple[str, ...]` | The names in `select: [-x, -y]`, without the `-`. Defaults to `()`; only set when `columns` is `None`. |
 
-These properties are derived from the fields: `schema_name` (`"dbo"`), `table_name` (`"JOBS"`), and `pool` (`"change_tracking_dbo_jobs"`).
+These properties are derived from the fields: `schema_name` (`"dbo"`), `table_name` (`"JOBS"`), `pool` (`"change_tracking_dbo_jobs"`), and `is_resolved` (`True` when `columns` is set).
+
+`spec.resolve(available)` returns the spec with `columns` filled in from a list of the table's column names, as described in [Which columns are read](how-it-works.md#which-columns-are-read). It raises `ValueError`, listing the available columns, if a key or excluded column isn't in the list. The SQL methods below need a resolved spec.
 
 Identifiers are checked when the spec is built: see [Validation](configuration.md#validation).
 
@@ -94,6 +97,7 @@ Produces the version numbers and SQL for each run. Subclass it to change the SQL
 | Method | Returns |
 | --- | --- |
 | `get_versions(spec)` | `ChangeTrackingVersions`. Raises `dg.Failure` if Change Tracking isn't readable for the table. |
+| `get_columns(spec)` | The table's column names, in table order, from `INFORMATION_SCHEMA.COLUMNS`. Called only when `select` doesn't list the columns. |
 | `snapshot_sql(spec, current_version)` | SQL selecting every row, with `change_op = 'I'` and `change_version = current_version`. |
 | `changes_sql(spec, last_version, current_version)` | SQL selecting rows changed after `last_version` and up to `current_version`. Deleted rows have null data columns. |
 
@@ -148,7 +152,7 @@ Neither command connects to anything; they only print SQL. `CONFIG` is a `Change
 
 ### `python -m sling_change_tracking preview CONFIG [--table T] [--last-version N] [--current-version N]`
 
-Prints the snapshot and changes SQL for each table, or for just `--table`.
+Prints the snapshot and changes SQL for each table, or for just `--table`. For a stream whose columns are read at run time, it prints a comment saying so and uses the placeholder column `[__columns_read_at_run_time__]` in the SQL.
 
 ```bash
 python -m sling_change_tracking preview defs/dispatch/defs.yaml --table dbo.JOBS --last-version 100 --current-version 120

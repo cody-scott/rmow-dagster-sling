@@ -63,22 +63,21 @@ defaults:
     dagster: {group: dispatch}
 
 streams:
-  dbo.JOBS:                             # Change Tracking
+  dbo.JOBS:                             # Change Tracking, every column
     primary_key: [id, job_date]
-    select: [id, job_date, customer_id, status, amount]
     meta: {change_tracking: true}
 
   dbo.CASES:
     primary_key: case_id                # a string works for a single column
-    select: [status, opened_at, closed_at]
+    select: [-notes, -attachment]       # every column except these
     meta:
       change_tracking: true
       dagster:
         description: Customer support cases.
 
-  dbo.JOB_TAGS:                         # a link table: key columns only
-    primary_key: [job_id, tag_id]
-    select: [job_id, tag_id]
+  dbo.PAYMENTS:
+    primary_key: payment_id
+    select: [job_id, amount, paid_at]   # exactly these, plus the key
     meta: {change_tracking: true}
 
   dbo.STATUS_CODES:                     # plain Sling stream: a small lookup table
@@ -92,8 +91,8 @@ defaults:
   object: raw_dispatch.{stream_schema}__{stream_table}
   meta: {change_tracking: true}
 streams:
-  dbo.JOBS:     {primary_key: [id, job_date], select: [customer_id, status]}
-  dbo.CASES:    {primary_key: [case_id], select: [status]}
+  dbo.JOBS:     {primary_key: [id, job_date]}
+  dbo.CASES:    {primary_key: [case_id], select: [-notes]}
   dbo.STATUS_CODES:
     mode: full-refresh
     meta: {change_tracking: false}      # a stream's own value wins
@@ -105,7 +104,7 @@ streams:
 | --- | --- | --- |
 | `meta.change_tracking` | `true`, on the stream or in `defaults.meta` | Missing or `false` |
 | `primary_key` | Required (list or string). Sling merges on it, so it must match the real key in SQL Server. | As in Sling |
-| `select` | Required: the columns to replicate. The primary key is added if it's missing. | As in Sling |
+| `select` | Optional, as in Sling. See [Choosing columns](#choosing-columns). | As in Sling |
 | `object` | The target table | As in Sling |
 | `target_options`, `source_options` | Passed to Sling | As in Sling |
 | `mode`, `sql`, `update_key` | Ignored: each run sets its own mode and SQL | As in Sling |
@@ -113,13 +112,30 @@ streams:
 
 Everything else (`meta.dagster` asset keys, groups, descriptions and deps, `translation`, the replication's `env`) works as in dagster-sling.
 
-### Why `select` lists the columns
+### Choosing columns
 
-For now, a Change Tracking stream copies only the columns in `select`. That means:
+`select` on a Change Tracking stream works as it does in Sling:
 
-- **New source columns don't appear in the warehouse unannounced.** Someone has to add them to `select`.
-- **Sensitive columns stay behind.** Leave out `ssn` or `notes`, and they're never read.
-- **A renamed or dropped source column fails the run loudly.** Nothing goes silently null. The version isn't advanced, so after you fix `select`, no changes are lost.
+| `select` | Columns replicated | Columns read from SQL Server on each run |
+| --- | --- | --- |
+| missing, `*` or `["*"]` | every column | yes |
+| `[-notes, -attachment]` | every column except these | yes |
+| `[customer_id, status]` | exactly these, plus the primary key | no |
+
+The primary key columns are always replicated, so you don't need to list them. Excluding one is an error.
+
+When `select` doesn't list the columns, each run reads them from `INFORMATION_SCHEMA.COLUMNS`, in table order, just before it builds the SQL. Nothing is read when Dagster loads the definitions. Names are matched case-insensitively, and the source's casing is kept (`select: [-NOTES]` drops `Notes`). The primary key columns keep the casing you gave in `primary_key`.
+
+You can't mix included and excluded columns (`[status, -notes]`). That fails when the definitions load. An excluded column that isn't in the table fails the run, and the error lists the table's columns.
+
+### Schema drift
+
+Which form you pick decides what happens when the source table changes:
+
+- **`select` missing or exclusions only.** A new source column is picked up by the next run. Sling adds it to the target (its default `add_new_columns`), and rows loaded earlier hold null in it until they change or you [reload the table](operations.md#full-reload). A dropped source column stays in the target and is null in new rows. No run fails, and nobody has to step in.
+- **An explicit list.** New source columns are left out until you add them to `select`. A listed column that's renamed or dropped fails the run with SQL Server's "Invalid column name" error. The version isn't advanced, so no changes are lost once you fix `select`.
+
+Use an explicit list or exclusions to keep sensitive columns such as `ssn` out of the warehouse. With exclusions, a new sensitive column is replicated until you exclude it, so use an explicit list if that matters.
 
 ## One op per stream
 
@@ -212,13 +228,12 @@ Stream settings other than `mode`, `sql`, `select` and `update_key` are passed t
 streams:
   dbo.STAFF:
     primary_key: [StaffId]
-    select: [StaffId, FirstName, LastName]
     target_options:
       column_casing: snake
     meta: {change_tracking: true}
 ```
 
-The primary key and the column names in `select` stay as they are in SQL Server (`StaffId`). Only the target column names change. See [Sling's target options](https://docs.slingdata.io/concepts/replication/target-options) for the full list.
+The primary key and any column names in `select` stay as they are in SQL Server (`StaffId`). Only the target column names change. See [Sling's target options](https://docs.slingdata.io/concepts/replication/target-options) for the full list.
 
 Sling environment settings go in the replication's `env`, and they apply to every stream in the file:
 
@@ -235,12 +250,15 @@ Change Tracking streams are checked when Dagster loads the definitions, so mista
 | Mistake | Error |
 | --- | --- |
 | no `primary_key` | `stream 'dbo.JOBS': Change Tracking streams need primary_key` |
-| no `select` | `stream 'dbo.JOBS': Change Tracking streams need select, listing the columns to replicate` |
+| `select: [status, -notes]` | `stream 'dbo.JOBS': select can't mix included and excluded (-) columns; …` |
+| `select: [-id]` where `id` is the key | `stream 'dbo.JOBS': dbo.JOBS: select excludes primary key columns ['id']; key columns are always replicated` |
 | `dbo.*` as a Change Tracking stream | `stream 'dbo.*': Change Tracking streams can't use wildcards; list each table as its own stream` |
 | stream name `JOBS` | `stream 'JOBS': table must be 'schema.table', got 'JOBS'` |
 | `select: [opened at]` | `stream 'dbo.JOBS': Invalid column 'opened at': use letters, digits and underscores only.` |
 
-Names must be plain identifiers: letters, digits and underscores, not starting with a digit. They're written into SQL, so anything else is rejected. A table or column whose name has spaces or other characters isn't supported. A view doesn't help, because `CHANGETABLE` only works on base tables.
+Names must be plain identifiers: letters, digits and underscores, not starting with a digit. They're written into SQL, so anything else is rejected. A table or column whose name has spaces or other characters isn't supported. When the columns are read from the table, a run fails on such a column and tells you to leave it out with `select: ['-<name>']`.
+
+Errors that need the table's columns, such as excluding a column that doesn't exist, show up when the run starts. See [Operations](operations.md#troubleshooting). A view doesn't help, because `CHANGETABLE` only works on base tables.
 
 ## Command line
 
@@ -251,6 +269,6 @@ python -m sling_change_tracking preview defs/dispatch/defs.yaml --table dbo.JOBS
 python -m sling_change_tracking dba-setup defs/dispatch/defs.yaml --user svc_sling
 ```
 
-A `tables.yaml` from earlier versions is rejected with a pointer to this page. To move one over, make each table a stream with `meta: {change_tracking: true}`, `primary_key`, and `select` set to its `columns`. Put `target_schema` into `defaults.object`, and `source_conn` / `target_conn` into `source` / `target`.
+A `tables.yaml` from earlier versions is rejected with a pointer to this page. To move one over, make each table a stream with `meta: {change_tracking: true}`, `primary_key`, and `select` set to its `columns` (or leave `select` out to replicate every column). Put `target_schema` into `defaults.object`, and `source_conn` / `target_conn` into `source` / `target`.
 
 See the [API reference](api.md#command-line) for every option.

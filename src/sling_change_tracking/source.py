@@ -45,8 +45,19 @@ class SqlServerChangeTracking:
             )
         return ChangeTrackingVersions(int(row["current_version"]), int(row["min_valid_version"]))
 
+    def get_columns(self, spec: ChangeTrackedTable) -> list[str]:
+        """The table's column names, in table order. Called only when `select` doesn't list them."""
+        rows = Connection(spec.source_conn).exec(f"""
+            select COLUMN_NAME as column_name
+            from INFORMATION_SCHEMA.COLUMNS
+            where TABLE_SCHEMA = '{spec.schema_name}' and TABLE_NAME = '{spec.table_name}'
+            order by ORDINAL_POSITION
+        """)
+        return [str(next(v for k, v in row.items() if k.lower() == "column_name")) for row in rows]
+
     def snapshot_sql(self, spec: ChangeTrackedTable, current_version: int) -> str:
         """Every row in the table, stamped with the version the snapshot starts from."""
+        _require_columns(spec)
         columns = _column_list("t", [*spec.primary_key, *spec.columns])
         return dedent(f"""
             select
@@ -63,6 +74,7 @@ class SqlServerChangeTracking:
           (change_op = 'D', data columns null, because the left join finds nothing).
         - Changes newer than `current_version` are left for the next run, which starts there.
         """
+        _require_columns(spec)
         key_columns = _column_list("changes", spec.primary_key)
         data_columns = _column_list("t", spec.columns)
         join_on = "\n                and ".join(f"t.[{c}] = changes.[{c}]" for c in spec.primary_key)
@@ -77,6 +89,11 @@ class SqlServerChangeTracking:
                 on {join_on}
             where changes.SYS_CHANGE_VERSION <= {current_version}
         """).strip()
+
+
+def _require_columns(spec: ChangeTrackedTable) -> None:
+    if not spec.is_resolved:
+        raise ValueError(f"{spec.table}: columns aren't known yet; call spec.resolve(get_columns(spec)) first")
 
 
 def _table(spec: ChangeTrackedTable) -> str:
