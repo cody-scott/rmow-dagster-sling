@@ -95,7 +95,9 @@ def test_my_own_table(smoke):
 | `unit` | `pytest` (smoke tests skipped) | ~1 min |
 | `smoke (SQL Server -> Postgres)` | The smoke tests, against SQL Server 2022 and Postgres 16 service containers | ~4 min |
 
-To see results from the terminal:
+`.gitlab-ci.yml` runs the same two jobs on GitLab, for merge requests, the default branch and tags. It uses the `ghcr.io/astral-sh/uv:python3.12-bookworm-slim` image, reaches the databases through the service aliases `mssql` and `postgres`, and caches uv downloads keyed on `uv.lock`. The smoke job needs a runner that can start service containers (the Docker or Kubernetes executor) with enough memory for SQL Server (about 2 GB).
+
+To see GitHub results from the terminal:
 
 ```bash
 gh run list --branch my-branch

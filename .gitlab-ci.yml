@@ -1,0 +1,66 @@
+# GitLab CI: the same two jobs as .github/workflows/ci.yml.
+#   unit  - pytest (smoke tests skip themselves without SMOKE_MSSQL_HOST)
+#   smoke - the smoke tests against SQL Server 2022 and Postgres 16 service containers
+
+# Run for merge requests, the default branch and tags; skip the duplicate branch
+# pipeline when a merge request is open for that branch.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+stages:
+  - test
+
+default:
+  image: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+  interruptible: true
+
+variables:
+  UV_CACHE_DIR: "$CI_PROJECT_DIR/.uv-cache"
+  UV_LINK_MODE: copy
+  UV_PYTHON: "3.12"
+
+.uv-cache:
+  cache:
+    key:
+      files:
+        - uv.lock
+    paths:
+      - .uv-cache
+  after_script:
+    - uv cache prune --ci
+
+unit:
+  extends: .uv-cache
+  stage: test
+  script:
+    - uv run --extra test pytest -v
+
+smoke:
+  extends: .uv-cache
+  stage: test
+  services:
+    - name: mcr.microsoft.com/mssql/server:2022-latest
+      alias: mssql
+      variables:
+        ACCEPT_EULA: "Y"
+        MSSQL_SA_PASSWORD: Smoke_Test_Pw1!
+    - name: postgres:16-alpine
+      alias: postgres
+      variables:
+        POSTGRES_PASSWORD: smoke
+  variables:
+    SMOKE_MSSQL_HOST: mssql
+    SMOKE_MSSQL_PORT: "1433"
+    SMOKE_MSSQL_PASSWORD: Smoke_Test_Pw1!
+    SMOKE_PG_HOST: postgres
+    SMOKE_PG_PORT: "5432"
+    SMOKE_PG_PASSWORD: smoke
+  script:
+    # The test waits for SQL Server to accept logins before starting.
+    - uv run --extra test --extra smoke pytest tests/test_smoke_sqlserver_postgres.py -v
