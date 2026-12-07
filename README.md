@@ -108,7 +108,7 @@ The component has no schedule, the same as dagster-sling's. Add one beside it (s
 
 ## Install
 
-```bash
+uv add git+https://github.com/cody-scott/rmow-dagster-sling.git
 pip install git+https://github.com/cody-scott/rmow-dagster-sling.git
 ```
 
