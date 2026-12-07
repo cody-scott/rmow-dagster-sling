@@ -97,7 +97,7 @@ Then it:
 2. puts the primary key columns first, in `primary_key`'s casing;
 3. adds the rest in table order, in the table's casing, leaving out the excluded ones.
 
-The resolved list is logged at debug level, along with the SQL. It's read on every run and never stored, so a column added to or dropped from the source simply shows up, or stops showing up, in the next run's SQL. Sling adds new columns to the target. Dropped ones stay there and are null in new rows. See [Schema drift](configuration.md#schema-drift).
+The resolved list is logged at debug level, along with the SQL. It's read on every run and never stored, so a column added to or dropped from the source simply shows up, or stops showing up, in the next run's SQL. Sling adds new columns to the target. Dropped ones stay there and are null in new rows. See [Schema drift](index.md#schema-drift).
 
 Dagster never queries SQL Server when it loads the definitions, so a code location still loads when SQL Server is down.
 
@@ -119,7 +119,7 @@ The table is the stream's `object`, as in any Sling replication. For example, `d
 
 Change Tracking records the *net* change to each row since a version, not every individual statement. The data columns are read from the live table when the run happens. So the target shows each row's latest state, plus the net operation since the last run.
 
-Every case below runs against a real SQL Server in the [smoke tests](development.md#smoke-tests).
+Every case below runs against a real SQL Server in the [smoke tests](../development.md#smoke-tests).
 
 | Between two runs, the source… | The target row ends up as | Notes |
 | --- | --- | --- |

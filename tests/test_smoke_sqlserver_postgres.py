@@ -1,6 +1,6 @@
 """Smoke tests against real databases: SQL Server (Change Tracking) -> Postgres, through Dagster and Sling.
 
-Every test loads a ChangeTrackingComponent from a defs.yaml + replication.yaml, as a user would.
+Every test loads a SlingReplicationCollectionComponent from a defs.yaml + replication.yaml, as a user would.
 Every path a run can take is exercised against a real SQL Server, so Change Tracking's own behaviour
 (what CHANGETABLE reports for each kind of change) is tested, not assumed. Each test gets a fresh
 source database, a fresh target schema and a fresh Dagster instance.
@@ -24,7 +24,7 @@ import pytest
 import yaml
 from dagster.components.testing import create_defs_folder_sandbox
 
-from rmow_dagster_sling import FULL_RELOAD_TAG, VERSION_KEY, ChangeTrackingComponent, SqlServerChangeTracking
+from rmow_dagster_sling import FULL_RELOAD_TAG, VERSION_KEY, SlingReplicationCollectionComponent, SqlServerChangeTracking
 
 pytestmark = pytest.mark.skipif(not os.environ.get("SMOKE_MSSQL_HOST"), reason="SMOKE_MSSQL_HOST not set")
 
@@ -80,7 +80,7 @@ def target_columns(table):
 # ---------------------------------------------------------------- harness
 
 
-class SmokeComponent(ChangeTrackingComponent):
+class SmokeComponent(SlingReplicationCollectionComponent):
     """The real component, with a swappable Change Tracking reader so tests can commit mid-run."""
 
     source = SqlServerChangeTracking()
@@ -622,7 +622,7 @@ def test_component_drop_in_with_change_tracking_and_plain_streams(smoke, monkeyp
     mssql("insert dbo.STATUS_CODES values ('O', 'open')")
 
     defs_yaml = {
-        "type": "rmow_dagster_sling.ChangeTrackingComponent",
+        "type": "rmow_dagster_sling.SlingReplicationCollectionComponent",
         "attributes": {
             "connections": {
                 "INLINE_MSSQL": {

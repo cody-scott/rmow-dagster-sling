@@ -17,7 +17,7 @@ pytest
 
 ## Smoke tests
 
-The smoke tests run every path against a real SQL Server with Change Tracking and a real Postgres target, so SQL Server's own behaviour is tested rather than assumed. Each test writes a `defs.yaml` and `replication.yaml` and loads `ChangeTrackingComponent` from them, as a user would. Each test gets a fresh database, a fresh target schema and a fresh Dagster instance.
+The smoke tests run every path against a real SQL Server with Change Tracking and a real Postgres target, so SQL Server's own behaviour is tested rather than assumed. Each test writes a `defs.yaml` and `replication.yaml` and loads `SlingReplicationCollectionComponent` from them, as a user would. Each test gets a fresh database, a fresh target schema and a fresh Dagster instance.
 
 They cover:
 

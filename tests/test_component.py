@@ -1,4 +1,4 @@
-"""ChangeTrackingComponent: a drop-in for dagster_sling.SlingReplicationCollectionComponent."""
+"""rmow_dagster_sling.SlingReplicationCollectionComponent: a drop-in for dagster-sling's component."""
 
 import sqlite3
 import textwrap
@@ -7,22 +7,22 @@ from pathlib import Path
 
 import dagster as dg
 import pytest
+import dagster_sling
 import yaml
 from dagster.components.testing import create_defs_folder_sandbox
-from dagster_sling import SlingReplicationCollectionComponent
 
 from sling import Connection
 
 from rmow_dagster_sling import (
     FULL_RELOAD_TAG,
     VERSION_KEY,
-    ChangeTrackingComponent,
     ChangeTrackingVersions,
+    SlingReplicationCollectionComponent,
     SqlServerChangeTracking,
 )
 
 DAGSTER_SLING_TYPE = "dagster_sling.SlingReplicationCollectionComponent"
-CHANGE_TRACKING_TYPE = "rmow_dagster_sling.ChangeTrackingComponent"
+COMPONENT_TYPE = "rmow_dagster_sling.SlingReplicationCollectionComponent"
 
 
 class FakeSqliteChangeTracking(SqlServerChangeTracking):
@@ -62,7 +62,7 @@ class FakeSqliteChangeTracking(SqlServerChangeTracking):
         )
 
 
-class FakeComponent(ChangeTrackingComponent):
+class FakeComponent(SlingReplicationCollectionComponent):
     """Reads 'Change Tracking' from SQLite, so tests run without SQL Server."""
 
     def build_source(self):
@@ -127,9 +127,9 @@ def test_same_files_give_the_same_assets_as_dagster_sling_with_one_op_per_stream
     with load(DAGSTER_SLING_TYPE, attributes, files) as (sling_component, sling_defs):
         expected = asset_specs(sling_defs)
         assert op_names(sling_defs) == ["replication"]
-    with load(CHANGE_TRACKING_TYPE, attributes, files) as (component, defs):
+    with load(COMPONENT_TYPE, attributes, files) as (component, defs):
         actual = asset_specs(defs)
-        assert isinstance(component, SlingReplicationCollectionComponent)
+        assert isinstance(component, dagster_sling.SlingReplicationCollectionComponent)
         assert op_names(defs) == ["replication__main_customers", "replication__main_orders"]
         assert all(assets_def.op.tags.get("team") == "data" for assets_def in defs.assets)
 
@@ -255,7 +255,7 @@ def test_change_tracking_in_defaults_applies_to_every_stream():
 def load_error(replication):
     attributes = {"replications": [{"path": "replication.yaml"}]}
     with pytest.raises(Exception) as error:
-        with load(CHANGE_TRACKING_TYPE, attributes, {"replication.yaml": replication}):
+        with load(COMPONENT_TYPE, attributes, {"replication.yaml": replication}):
             pass
     return str(error.value) + str(error.value.__cause__)
 
@@ -328,7 +328,7 @@ def test_wildcard_plain_stream_still_loads():
           main.*:
     """
     attributes = {"replications": [{"path": "replication.yaml"}]}
-    with load(CHANGE_TRACKING_TYPE, attributes, {"replication.yaml": replication}) as (_, defs):
+    with load(COMPONENT_TYPE, attributes, {"replication.yaml": replication}) as (_, defs):
         assert op_names(defs) == ["replication__main__"]
 
 
@@ -337,7 +337,7 @@ def test_command_line_reads_a_component_defs_yaml(tmp_path, monkeypatch, capsys)
 
     (tmp_path / "replication.yaml").write_text(textwrap.dedent(MIXED_REPLICATION))
     (tmp_path / "defs.yaml").write_text(yaml.safe_dump({
-        "type": CHANGE_TRACKING_TYPE,
+        "type": COMPONENT_TYPE,
         "attributes": {"replications": [{"path": "replication.yaml"}]},
     }))
     monkeypatch.setattr("sys.argv", ["prog", "dba-setup", str(tmp_path / "defs.yaml"), "--user", "svc_sling"])
@@ -351,7 +351,7 @@ def test_example_loads():
     example = Path(__file__).parent.parent / "examples" / "component"
     files = {name: (example / name).read_text() for name in ("replication.yaml",)}
     attributes = yaml.safe_load((example / "defs.yaml").read_text())["attributes"]
-    with load(CHANGE_TRACKING_TYPE, attributes, files) as (_, defs):
+    with load(COMPONENT_TYPE, attributes, files) as (_, defs):
         assert len(defs.assets) == 3
         assert all(assets_def.op.name.startswith("replication__") for assets_def in defs.assets)
 
@@ -547,7 +547,7 @@ def test_command_line_dba_setup_prints_grants_for_change_tracking_streams_only(
             mode: full-refresh
     """))
     (tmp_path / "defs.yaml").write_text(yaml.safe_dump({
-        "type": CHANGE_TRACKING_TYPE,
+        "type": COMPONENT_TYPE,
         "attributes": {"replications": [{"path": "replication.yaml"}]},
     }))
     monkeypatch.setattr("sys.argv", ["prog", "dba-setup", str(tmp_path / "defs.yaml"), "--user", "svc"])

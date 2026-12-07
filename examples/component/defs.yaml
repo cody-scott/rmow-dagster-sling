@@ -1,6 +1,6 @@
 # Drop-in replacement for dagster_sling.SlingReplicationCollectionComponent.
 # Same attributes; only `type` differs. Put this folder under your project's defs/ folder.
-type: rmow_dagster_sling.ChangeTrackingComponent
+type: rmow_dagster_sling.SlingReplicationCollectionComponent
 
 attributes:
   connections:
