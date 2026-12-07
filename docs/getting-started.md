@@ -1,21 +1,8 @@
 # Getting started
 
-This walkthrough takes one table from SQL Server to Snowflake. Along the way it shows the first run (a full copy), an incremental run, and a delete.
+This walkthrough loads a dispatch system's SQL Server database into Snowflake. It starts with two plain Sling streams, each in its own op, then adds a table loaded from SQL Server Change Tracking.
 
-The example uses a dispatch system: database `Dispatch`, table `dbo.JOBS`, replicated into Snowflake schema `RAW.RAW_DISPATCH`.
-
-```sql
--- the source table
-CREATE TABLE dbo.JOBS (
-    id          int           NOT NULL,
-    job_date    date          NOT NULL,
-    customer_id int           NOT NULL,
-    status      varchar(20)   NULL,
-    amount      decimal(12,2) NULL,
-    notes       varchar(max)  NULL,
-    CONSTRAINT pk_jobs PRIMARY KEY (id, job_date)
-);
-```
+The example uses database `Dispatch`, replicated into Snowflake schema `RAW.RAW_DISPATCH`. If you only need plain Sling streams, stop after [step 5](#5-run-it).
 
 ## 1. Install
 
@@ -23,37 +10,17 @@ CREATE TABLE dbo.JOBS (
 pip install git+https://github.com/cody-scott/rmow-dagster-sling.git
 ```
 
-This installs Dagster, the `sling` Python package and PyYAML. The first time Sling runs, it downloads its binary. If the server can't reach GitHub, install the binary yourself and set `SLING_BINARY=/path/to/sling`.
+This installs Dagster, dagster-sling, the `sling` Python package and PyYAML. The first time Sling runs, it downloads its binary. If the server can't reach GitHub, install the binary yourself and set `SLING_BINARY=/path/to/sling`.
 
-## 2. Turn on Change Tracking
+## 2. Add the component
 
-Change Tracking is switched on per database, then per table. A DBA runs this once:
-
-```sql
--- once per database; pick a retention comfortably longer than the gap between runs
-ALTER DATABASE [Dispatch] SET CHANGE_TRACKING = ON (CHANGE_RETENTION = 14 DAYS, AUTO_CLEANUP = ON);
-
--- once per table
-ALTER TABLE [dbo].[JOBS] ENABLE CHANGE_TRACKING;
-
--- the login Sling connects as
-GRANT VIEW CHANGE TRACKING ON [dbo].[JOBS] TO [svc_sling];
-GRANT SELECT ON [dbo].[JOBS] TO [svc_sling];
-```
-
-The table must have a primary key. Change Tracking can't be enabled without one.
-
-Once your config lists more tables, the package can write these statements for you. See [step 4](#4-print-the-dba-statements).
-
-## 3. Add the component
-
-`ChangeTrackingComponent` lives in a Dagster project's `defs/` folder, the same as dagster-sling's component. If you don't have a project yet, `uvx create-dagster project my-project` creates one. Then add a folder for the source database with two files.
+The component lives in a Dagster project's `defs/` folder, the same as dagster-sling's. If you don't have a project yet, `uvx create-dagster project my-project` creates one. You can scaffold the folder with `dg scaffold defs rmow_dagster_sling.SlingReplicationCollectionComponent dispatch`, or write the two files yourself.
 
 `defs.yaml` holds the connections and points at the replication file:
 
 ```yaml
 # defs/dispatch/defs.yaml
-type: rmow_dagster_sling.ChangeTrackingComponent
+type: rmow_dagster_sling.SlingReplicationCollectionComponent
 attributes:
   connections:
     MSSQL_DISPATCH:
@@ -76,7 +43,11 @@ attributes:
       include_metadata: [row_count]      # records the target's row count after each run
 ```
 
-`replication.yaml` is a normal Sling replication file. `meta: {change_tracking: true}` marks the stream as Change Tracking:
+If you already use dagster-sling's component, this is the same file with a different module prefix on `type:`.
+
+## 3. Write the replication file
+
+`replication.yaml` is a normal Sling replication file. Start with two plain streams: a small lookup table copied in full, and a customers table loaded by its `modified_at` column:
 
 ```yaml
 # defs/dispatch/replication.yaml
@@ -85,37 +56,21 @@ target: SNOWFLAKE_RAW
 env:
   SLING_LOADED_AT_COLUMN: true           # adds a _sling_loaded_at timestamp column
 defaults:
-  object: raw_dispatch.{stream_schema}__{stream_table}   # lands in raw_dispatch.dbo__jobs
+  object: raw_dispatch.{stream_schema}__{stream_table}   # dbo.CUSTOMERS lands in raw_dispatch.dbo__customers
   meta:
     dagster: {group: dispatch}
 streams:
-  dbo.JOBS:
-    primary_key: [id, job_date]
-    select: [id, job_date, customer_id, status, amount]  # notes is left out on purpose
-    meta: {change_tracking: true}
+  dbo.STATUS_CODES:
+    mode: full-refresh
+  dbo.CUSTOMERS:
+    mode: incremental
+    primary_key: [customer_id]
+    update_key: modified_at
 ```
 
-You list the columns to copy in `select`, and nothing else is copied. Here `notes` stays behind. A column added to the source later also stays behind until you add it to `select`. [Configuration](configuration.md) covers every setting, and how to give connections as environment variables instead.
+[Configuration](configuration.md) covers every setting, and how to give connections as environment variables instead.
 
-## 4. Print the DBA statements
-
-The `dba-setup` command writes the step 2 statements for every Change Tracking stream:
-
-```bash
-python -m rmow_dagster_sling dba-setup defs/dispatch/defs.yaml --user svc_sling --retention-days 14
-```
-
-```sql
--- Run once per database (skip if Change Tracking is already on).
--- Keep retention well above the longest outage you expect; see docs/operations.md.
--- ALTER DATABASE [<database>] SET CHANGE_TRACKING = ON (CHANGE_RETENTION = 14 DAYS, AUTO_CLEANUP = ON);
-
-ALTER TABLE [dbo].[JOBS] ENABLE CHANGE_TRACKING;
-GRANT VIEW CHANGE TRACKING ON [dbo].[JOBS] TO [svc_sling];
-GRANT SELECT ON [dbo].[JOBS] TO [svc_sling];
-```
-
-## 5. Add a schedule
+## 4. Add a schedule
 
 The component has no schedule, the same as dagster-sling's. Add one in a file beside the component's folder, not inside it:
 
@@ -130,18 +85,79 @@ dispatch_hourly = dg.ScheduleDefinition(
 )
 ```
 
-Check that it loads, then start Dagster:
+## 5. Run it
+
+Check that the definitions load, then start Dagster:
 
 ```bash
 dg check defs
 dg dev
 ```
 
-You get one asset per stream (`dbo.JOBS` here is `target/dbo/jobs`, the key dagster-sling gives it), each with its own op, `replication__dbo_jobs`. Streams run in parallel, so a failure in one doesn't stop the others.
+You get one asset per stream, with the keys dagster-sling gives them: `target/dbo/status_codes` and `target/dbo/customers`. Each has its own op, `replication__dbo_status_codes` and `replication__dbo_customers`. With dagster-sling's component, both streams would share one op.
 
-## 6. First run: a full copy
+Select both assets in the UI and click **Materialize**. The two ops run in parallel. If one fails, the other still loads, and you can re-run just the failed one (see [Re-running one stream](operations.md#re-running-one-stream)).
 
-Open the asset in the Dagster UI and click **Materialize**. There's no previous version yet, so this run copies the whole table:
+Turn on `dispatch_hourly` under **Automation** to load them every hour. That's all a plain-Sling setup needs. The rest of this page adds a Change Tracking stream.
+
+## 6. Turn on Change Tracking for a table
+
+Change Tracking suits tables with a primary key but no reliable "last modified" column, or where you need deletes. See [When to use it](change-tracking/index.md#when-to-use-it). This example uses `dbo.JOBS`:
+
+```sql
+-- the source table
+CREATE TABLE dbo.JOBS (
+    id          int           NOT NULL,
+    job_date    date          NOT NULL,
+    customer_id int           NOT NULL,
+    status      varchar(20)   NULL,
+    amount      decimal(12,2) NULL,
+    notes       varchar(max)  NULL,
+    CONSTRAINT pk_jobs PRIMARY KEY (id, job_date)
+);
+```
+
+A DBA runs this once:
+
+```sql
+-- once per database; pick a retention comfortably longer than the gap between runs
+ALTER DATABASE [Dispatch] SET CHANGE_TRACKING = ON (CHANGE_RETENTION = 14 DAYS, AUTO_CLEANUP = ON);
+
+-- once per table
+ALTER TABLE [dbo].[JOBS] ENABLE CHANGE_TRACKING;
+
+-- the login Sling connects as
+GRANT VIEW CHANGE TRACKING ON [dbo].[JOBS] TO [svc_sling];
+GRANT SELECT ON [dbo].[JOBS] TO [svc_sling];
+```
+
+The table must have a primary key. Change Tracking can't be enabled without one. Once you have more Change Tracking streams, `python -m rmow_dagster_sling dba-setup defs/dispatch/defs.yaml --user svc_sling` prints these statements for all of them (see [Command line](change-tracking/index.md#command-line)).
+
+## 7. Add the Change Tracking stream
+
+Add the table to `replication.yaml`. `meta: {change_tracking: true}` marks it as a Change Tracking stream:
+
+```yaml
+streams:
+  dbo.STATUS_CODES:
+    mode: full-refresh
+  dbo.CUSTOMERS:
+    mode: incremental
+    primary_key: [customer_id]
+    update_key: modified_at
+  dbo.JOBS:
+    primary_key: [id, job_date]
+    select: [id, job_date, customer_id, status, amount]  # notes is left out on purpose
+    meta: {change_tracking: true}
+```
+
+You list the columns to copy in `select`, and nothing else is copied. Here `notes` stays behind. A column added to the source later also stays behind until you add it to `select`. Leave `select` out to copy every column. See [Choosing columns](change-tracking/index.md#choosing-columns).
+
+The new stream gets its own asset, `target/dbo/jobs`, and op, `replication__dbo_jobs`. It's in the `dispatch` group, so the hourly schedule picks it up.
+
+## 8. First Change Tracking run: a full copy
+
+Reload the definitions in the Dagster UI, open the new `dbo.JOBS` asset, and click **Materialize**. There's no previous version yet, so this run copies the whole table:
 
 ```text
 dbo.JOBS: mode=full-refresh, last_version=None, syncing to version 120
@@ -171,7 +187,7 @@ from raw_dispatch.dbo__jobs order by id;
 
 Every snapshot row has `change_op = 'I'` and the version the snapshot started from. The table also has a `_sling_loaded_at` timestamp column, from `SLING_LOADED_AT_COLUMN` in the replication's `env`.
 
-## 7. Change some data, run again
+## 9. Change some data, run again
 
 ```sql
 -- in SQL Server
@@ -206,13 +222,14 @@ To get the table's current contents, filter out the deletes:
 select * from raw_dispatch.dbo__jobs where change_op <> 'D';
 ```
 
-[Using the data downstream](downstream.md) shows how to do this in dbt.
+[Using the data downstream](change-tracking/downstream.md) shows how to do this in dbt.
 
-## 8. Run it on a schedule
+## 10. Keep it inside retention
 
-Turn on `dispatch_hourly` in the UI under **Automation**. Make sure runs keep happening well inside the retention period (14 days here). If runs stop for longer than that, the next run fails and asks for a full reload. See [Operations](operations.md#retention-exceeded).
+The hourly schedule from step 4 already runs `dbo.JOBS`. Make sure runs keep happening well inside the retention period (14 days here). If runs stop for longer than that, the next run fails and asks for a full reload. See [Retention exceeded](change-tracking/operations.md#retention-exceeded).
 
 ## Next steps
 
-- [How it works](how-it-works.md): what each run does, and how every kind of source change appears in the target.
-- [Recipes](recipes.md): several databases, per-table schedules, a one-click full reload.
+- [Configuration](configuration.md): every setting, op names, asset keys and connections.
+- [Recipes](recipes.md): several databases, per-stream schedules, other targets.
+- [How Change Tracking works](change-tracking/how-it-works.md): what each run does, and how every kind of source change appears in the target.

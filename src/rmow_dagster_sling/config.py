@@ -18,7 +18,7 @@ def _check_identifier(value: str, what: str) -> str:
 class ChangeTrackedTable:
     """One SQL Server table with Change Tracking enabled, and the columns to replicate.
 
-    ChangeTrackingComponent builds one for each Change Tracking stream in a replication.yaml.
+    SlingReplicationCollectionComponent builds one for each Change Tracking stream in a replication.yaml.
     SqlServerChangeTracking's methods take one, so a subclass of it can read any field.
 
         table:          source table as "schema.table", e.g. "dbo.JOBS" (the stream name)

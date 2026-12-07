@@ -1,7 +1,7 @@
 [project]
 name = "rmow-dagster-sling"
 version = "0.1.0"
-description = "Replicate SQL Server Change Tracking tables to Snowflake with Sling, as Dagster assets."
+description = "A drop-in dagster-sling component that runs every Sling stream as its own Dagster op and asset, with SQL Server Change Tracking support."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

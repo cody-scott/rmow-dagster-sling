@@ -1,6 +1,23 @@
-"""Replicate SQL Server Change Tracking tables to Snowflake with Sling, as Dagster assets.
+"""A drop-in dagster-sling component that runs every Sling stream as its own Dagster op and asset, with SQL Server Change Tracking support.
 
-How a run works, per table:
+Use it as a drop-in replacement for dagster_sling.SlingReplicationCollectionComponent; only
+the module prefix of `type:` changes. Every stream in the replication.yaml becomes its own
+op and asset, so streams run in parallel and one failing doesn't stop the others:
+
+    # defs.yaml
+    type: rmow_dagster_sling.SlingReplicationCollectionComponent
+    attributes: {connections: ..., replications: [{path: replication.yaml}]}
+
+    # replication.yaml
+    streams:
+      dbo.CUSTOMERS:
+        mode: full-refresh                 # a plain Sling stream, run as dagster-sling runs it
+      dbo.JOBS:
+        primary_key: [id]
+        meta: {change_tracking: true}      # every column; or select: [a, b] / [-x, -y]
+
+Streams with `meta: {change_tracking: true}` are loaded from SQL Server Change Tracking.
+How a run works, per Change Tracking stream:
 
     1. Ask SQL Server for the current CT version and the oldest version it still keeps.
     2. Look up the version the previous run synced to (stored on the asset's
@@ -11,25 +28,10 @@ How a run works, per table:
          - previous version older than CT retention     -> fail; a full reload is needed
          - previous version newer than the source's     -> fail; a full reload is needed
     4. Run Sling and record the new version on the materialization.
-
-Use it as a drop-in replacement for dagster_sling.SlingReplicationCollectionComponent, with
-`meta: {change_tracking: true}` on the Change Tracking streams of the replication.yaml:
-
-    # defs.yaml
-    type: rmow_dagster_sling.ChangeTrackingComponent
-    attributes: {connections: ..., replications: [{path: replication.yaml}]}
-
-    # replication.yaml
-    streams:
-      dbo.JOBS:
-        primary_key: [id]
-        meta: {change_tracking: true}      # every column; or select: [a, b] / [-x, -y]
-
-Every stream is its own op and asset. Streams without the flag run as plain Sling.
 """
 
 from .assets import VERSION_KEY
-from .component import ChangeTrackingComponent
+from .component import SlingReplicationCollectionComponent
 from .config import ChangeTrackedTable
 from .planning import FULL_RELOAD_TAG
 from .source import CHANGE_OP_COLUMN, CHANGE_VERSION_COLUMN, ChangeTrackingVersions, SqlServerChangeTracking
@@ -42,7 +44,7 @@ __all__ = [
     "FULL_RELOAD_TAG",
     "VERSION_KEY",
     "ChangeTrackedTable",
-    "ChangeTrackingComponent",
     "ChangeTrackingVersions",
+    "SlingReplicationCollectionComponent",
     "SqlServerChangeTracking",
 ]

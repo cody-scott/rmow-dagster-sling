@@ -1,9 +1,9 @@
-"""A drop-in replacement for dagster_sling.SlingReplicationCollectionComponent, with Change Tracking.
+"""A drop-in replacement for dagster_sling.SlingReplicationCollectionComponent: one op per stream.
 
 The defs.yaml and replication.yaml are the same as dagster-sling's; only `type:` changes:
 
     # defs/dispatch/defs.yaml
-    type: rmow_dagster_sling.ChangeTrackingComponent
+    type: rmow_dagster_sling.SlingReplicationCollectionComponent
     attributes:
       connections:
         MSSQL_DISPATCH:
@@ -36,11 +36,12 @@ The defs.yaml and replication.yaml are the same as dagster-sling's; only `type:`
 
 Two differences from dagster-sling:
 
-- Every stream is its own op, so streams run in parallel and one failing doesn't stop
-  the others. Op names are "{op.name or file stem}__{stream}".
-- Streams with `meta.change_tracking: true` (in the stream or in `defaults`) are loaded
-  from SQL Server Change Tracking: a full snapshot on the first run, then only the rows
-  changed since the version the last run synced to. Their `mode` is set on each run.
+- Every stream is its own op and asset, plain Sling streams included, so streams run in
+  parallel and one failing doesn't stop the others. Op names are
+  "{op.name or file stem}__{stream}".
+- Optionally, streams with `meta.change_tracking: true` (in the stream or in `defaults`)
+  are loaded from SQL Server Change Tracking: a full snapshot on the first run, then only
+  the rows changed since the version the last run synced to. Their `mode` is set on each run.
 """
 
 import re
@@ -53,7 +54,8 @@ import dagster as dg
 import yaml
 from dagster.components.resolved.core_models import OpSpec
 from dagster_shared.utils import environ
-from dagster_sling import SlingReplicationCollectionComponent, SlingResource, sling_assets
+from dagster_sling import SlingReplicationCollectionComponent as DagsterSlingComponent
+from dagster_sling import SlingResource, sling_assets
 from dagster_sling.asset_decorator import get_streams_from_replication, streams_with_default_dagster_meta
 from dagster_sling.components.sling_replication_collection.component import (
     SlingComponentTranslator,
@@ -116,12 +118,14 @@ def change_tracking_spec(replication: Mapping[str, Any], stream_name: str) -> Ch
         raise ValueError(f"{where}: {error}") from error
 
 
-class ChangeTrackingComponent(SlingReplicationCollectionComponent):
-    """Sling replications as Dagster assets, one op per stream, with Change Tracking streams.
+class SlingReplicationCollectionComponent(DagsterSlingComponent):
+    """Sling replications as Dagster assets, with every stream in its own op and asset.
 
-    Takes the same attributes as dagster_sling.SlingReplicationCollectionComponent:
-    `connections`, and `replications` (each with `path`, `op`, `translation`,
-    `include_metadata`). Mark a stream as Change Tracking with `meta.change_tracking: true`
+    A drop-in for dagster_sling.SlingReplicationCollectionComponent (and a subclass of it),
+    with the same attributes: `connections`, and `replications` (each with `path`, `op`,
+    `translation`, `include_metadata`). Plain streams run exactly as dagster-sling runs them.
+
+    Optionally, mark a stream as Change Tracking with `meta.change_tracking: true`
     and give it `primary_key`. `select` is optional, as in Sling: missing or `*` for every
     column, `[a, b]` for just those, `[-x, -y]` for all but those.
     """
@@ -168,7 +172,7 @@ class ChangeTrackingComponent(SlingReplicationCollectionComponent):
         replication_spec: SlingReplicationSpecModel,
         translator: SlingComponentTranslator,
     ) -> dg.AssetsDefinition:
-        """A plain Sling stream, run exactly as SlingReplicationCollectionComponent runs it."""
+        """A plain Sling stream, run exactly as dagster-sling's component runs it."""
 
         @sling_assets(
             name=op_name,
@@ -274,7 +278,7 @@ class ChangeTrackingComponent(SlingReplicationCollectionComponent):
 
 
 def load_component_tables(defs_yaml: str | Path) -> list[ChangeTrackedTable]:
-    """The Change Tracking streams of a ChangeTrackingComponent defs.yaml, as table specs.
+    """The Change Tracking streams of a SlingReplicationCollectionComponent defs.yaml, as table specs.
 
     For the command line: reads each replication file, without loading a Dagster project.
     """

@@ -2,7 +2,7 @@
 
     python -m rmow_dagster_sling dba-setup defs.yaml --user svc_sling
 
-CONFIG is the defs.yaml of a ChangeTrackingComponent. Only its Change Tracking streams are used.
+CONFIG is the defs.yaml of a SlingReplicationCollectionComponent. Only its Change Tracking streams are used.
 
 Nothing is executed; this only prints.
 """
@@ -15,7 +15,7 @@ from .config import ChangeTrackedTable
 
 def _dba_setup(specs: list[ChangeTrackedTable], user: str, retention_days: int) -> None:
     print("-- Run once per database (skip if Change Tracking is already on).")
-    print("-- Keep retention well above the longest outage you expect; see docs/operations.md.")
+    print("-- Keep retention well above the longest outage you expect; see docs/change-tracking/operations.md.")
     print(
         "-- ALTER DATABASE [<database>] SET CHANGE_TRACKING = ON "
         f"(CHANGE_RETENTION = {retention_days} DAYS, AUTO_CLEANUP = ON);\n"
@@ -32,7 +32,7 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
 
     dba = commands.add_parser("dba-setup", help="print the SQL Server statements a DBA must run")
-    dba.add_argument("config", help="a ChangeTrackingComponent defs.yaml")
+    dba.add_argument("config", help="a SlingReplicationCollectionComponent defs.yaml")
     dba.add_argument("--user", required=True, help="the login Sling connects as")
     dba.add_argument("--retention-days", type=int, default=14)
 

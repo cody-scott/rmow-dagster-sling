@@ -65,7 +65,7 @@ sources:
             asset_key: ["target", "dbo", "cases"]
 ```
 
-The replication asset's key is the one dagster-sling gives the stream (see [Configuration](configuration.md#asset-keys-and-names)), unless you set `meta.dagster.asset_key`. Run `dg list defs` to print every asset key. If you use dagster-dbt's component, you can instead set the keys in its `translation`.
+The replication asset's key is the one dagster-sling gives the stream (see [Configuration](../configuration.md#asset-keys-and-names)), unless you set `meta.dagster.asset_key`. Run `dg list defs` to print every asset key. If you use dagster-dbt's component, you can instead set the keys in its `translation`.
 
 ## A staging model that drops deletes
 

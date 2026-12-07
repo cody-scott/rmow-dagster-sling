@@ -1,47 +1,51 @@
 # rmow-dagster-sling
 
-Replicate SQL Server **Change Tracking** tables to Snowflake (or any other [Sling](https://slingdata.io) target) as [Dagster](https://dagster.io) assets, one asset per table, through a drop-in replacement for dagster-sling's component.
+A drop-in [dagster-sling](https://docs.dagster.io/integrations/libraries/sling) component that runs every [Sling](https://slingdata.io) stream as its own [Dagster](https://dagster.io) op and asset, with SQL Server Change Tracking support.
 
-Use it for tables that have a primary key but no reliable "last modified" column. Change Tracking records every insert, update and delete, so rows that arrive late are picked up on the next run, even a year late with an old business date. Deletes come through too.
+Use it for every Sling load in Dagster. It reads the same `defs.yaml` and `replication.yaml` as dagster-sling's `SlingReplicationCollectionComponent`, and adds two things:
+
+- **Every stream is its own op and asset.** dagster-sling runs a whole replication file as one op, so streams wait on each other and one failure stops the rest. Here streams run in parallel, fail on their own, and can be re-run on their own.
+- **Optional SQL Server Change Tracking streams.** Add `meta: {change_tracking: true}` to a stream, and it loads a full snapshot on the first run, then only the rows inserted, updated or deleted since the last run. Use it for tables with a primary key but no reliable "last modified" column. See [Change Tracking](docs/change-tracking/index.md).
+
+You don't need Change Tracking to use the package. A replication with only plain Sling streams works as it does in dagster-sling, with one op per stream.
 
 ```mermaid
 flowchart LR
-    subgraph sqlserver["SQL Server"]
-        jobs[("dbo.JOBS")]
-        ct["Change Tracking<br/>keys + versions of changed rows"]
-        jobs -.- ct
+    subgraph sources["Sources"]
+        pg[("Postgres<br/>public.orders")]
+        lookup[("SQL Server<br/>dbo.STATUS_CODES")]
+        jobs[("SQL Server<br/>dbo.JOBS<br/>+ Change Tracking")]
     end
-    subgraph dagster["Dagster"]
-        sched(["Schedule, e.g. hourly"]) --> asset["Asset + op per stream<br/>from replication.yaml<br/><i>last synced version kept in metadata</i>"]
+    subgraph dagster["Dagster: one replication.yaml"]
+        sched(["Schedule, e.g. hourly"])
+        op1["op + asset<br/>replication__public_orders"]
+        op2["op + asset<br/>replication__dbo_status_codes"]
+        op3["op + asset<br/>replication__dbo_jobs<br/><i>last synced version in metadata</i>"]
+        sched --> op1 & op2 & op3
     end
-    subgraph snowflake["Snowflake"]
-        raw[("raw_dispatch.dbo__jobs<br/>+ change_op, change_version")]
-        dbt["dbt models<br/>filter out deletes"]
-        raw --> dbt
+    subgraph target["Snowflake (or any Sling target)"]
+        t1[("raw.public__orders")]
+        t2[("raw.dbo__status_codes")]
+        t3[("raw.dbo__jobs<br/>+ change_op, change_version")]
     end
-    asset -- "1 . read versions" --> ct
-    asset -- "2 . Sling reads snapshot<br/>or changes" --> jobs
-    asset -- "3 . Sling merges<br/>on primary key" --> raw
+    pg -- "Sling incremental" --> op1 --> t1
+    lookup -- "Sling full-refresh" --> op2 --> t2
+    jobs -- "snapshot, then<br/>only the changes" --> op3 --> t3
 ```
+
+## Differences from dagster-sling
+
+- **One op per stream.** Op names are `{op.name or replication file stem}__{stream}`, for example `replication__dbo_jobs`. Asset keys, groups, descriptions, `translation` and `include_metadata` are unchanged, so materialization history and lineage carry over when you switch.
+- **Change Tracking streams**, for streams with `meta.change_tracking: true`.
+- Nothing else. There are no new attributes and no new YAML keys outside `meta`.
 
 ## Quickstart
 
-`ChangeTrackingComponent` is a drop-in replacement for dagster-sling's `SlingReplicationCollectionComponent`. It reads the same `defs.yaml` and `replication.yaml`, and you mark the Change Tracking streams with `meta`.
-
-**1. Turn on Change Tracking** (a DBA runs this once):
-
-```sql
-ALTER DATABASE [Dispatch] SET CHANGE_TRACKING = ON (CHANGE_RETENTION = 14 DAYS, AUTO_CLEANUP = ON);
-ALTER TABLE [dbo].[JOBS] ENABLE CHANGE_TRACKING;
-GRANT VIEW CHANGE TRACKING ON [dbo].[JOBS] TO [svc_sling];
-GRANT SELECT ON [dbo].[JOBS] TO [svc_sling];
-```
-
-**2. Add the component** to your Dagster project's `defs/` folder. If you already use dagster-sling's component, change only its `type:`:
+**1. Add the component** to your Dagster project's `defs/` folder. If you already use dagster-sling's component, change only the module prefix of its `type:`:
 
 ```yaml
 # defs/dispatch/defs.yaml
-type: rmow_dagster_sling.ChangeTrackingComponent   # was dagster_sling.SlingReplicationCollectionComponent
+type: rmow_dagster_sling.SlingReplicationCollectionComponent   # was dagster_sling.SlingReplicationCollectionComponent
 attributes:
   connections:
     MSSQL_DISPATCH:
@@ -55,7 +59,7 @@ attributes:
     - path: replication.yaml
 ```
 
-**3. Mark the Change Tracking streams** in the replication file:
+**2. Write a normal Sling replication file.** Each stream becomes its own op and asset:
 
 ```yaml
 # defs/dispatch/replication.yaml
@@ -64,33 +68,43 @@ target: SNOWFLAKE_RAW
 defaults:
   object: raw_dispatch.{stream_schema}__{stream_table}
 streams:
-  dbo.JOBS:
-    primary_key: [id, job_date]
-    meta: {change_tracking: true}                     # loaded from Change Tracking, every column
-  dbo.CASES:
-    primary_key: [case_id]
-    select: [-notes]                                  # every column but notes
-    meta: {change_tracking: true}
   dbo.STATUS_CODES:
-    mode: full-refresh                                # a plain Sling stream
+    mode: full-refresh                                # plain Sling stream
+  dbo.CUSTOMERS:
+    mode: incremental                                 # plain Sling stream
+    primary_key: [customer_id]
+    update_key: modified_at
 ```
 
-**4. Run it**: `dg dev` (or `dagster dev`), then materialize the `dbo.JOBS` asset. The first run copies the whole table. Every run after that merges only what changed.
+**3. Run it**: `dg dev` (or `dagster dev`), then materialize the assets. The two streams run in parallel, in ops `replication__dbo_status_codes` and `replication__dbo_customers`.
 
-Every stream becomes its own op and asset, so streams run in parallel and one failing doesn't stop the others. The component has no schedule, the same as dagster-sling's. Add one beside it (see [Configuration](docs/configuration.md#schedules)). A full example is in [`examples/component/`](examples/component/).
+**4. Optionally, add a Change Tracking stream.** A DBA turns Change Tracking on for the table (see [Change Tracking](docs/change-tracking/index.md#dba-setup)), and you mark the stream:
+
+```yaml
+  dbo.JOBS:
+    primary_key: [id, job_date]
+    meta: {change_tracking: true}                     # every column; or select: [a, b] / [-x, -y]
+```
+
+The first run copies the whole table. Every run after that merges only what changed, deletes included.
+
+The component has no schedule, the same as dagster-sling's. Add one beside it (see [Configuration](docs/configuration.md#schedules)). A full example is in [`examples/component/`](examples/component/).
 
 ## Documentation
 
 | Guide | What's in it |
 | --- | --- |
-| [Getting started](docs/getting-started.md) | A full walkthrough, from enabling Change Tracking to the first incremental run, with the output you should see at each step |
-| [How it works](docs/how-it-works.md) | How each run decides what to load, what lands in the target, and what each kind of source change looks like there |
-| [Configuration](docs/configuration.md) | The component's `defs.yaml` and `replication.yaml`, every stream setting, schedules and connections |
-| [Using the data downstream](docs/downstream.md) | Querying the raw tables, handling soft deletes, dbt sources and incremental models |
-| [Operations](docs/operations.md) | Full reloads, retention, adding streams, concurrency, monitoring, and troubleshooting by error message |
-| [Recipes](docs/recipes.md) | Several source databases, different schedules per stream, a full-reload job, extra columns, other targets |
-| [API reference](docs/api.md) | The component, its extension points, and every public class and constant |
+| [Getting started](docs/getting-started.md) | A walkthrough: plain streams in their own ops first, then a Change Tracking stream, with the output at each step |
+| [Configuration](docs/configuration.md) | `defs.yaml`, `replication.yaml`, op names, asset keys, schedules, connections and Sling options |
+| [Operations](docs/operations.md) | Adding and removing streams, re-running one stream, concurrency and monitoring |
+| [Recipes](docs/recipes.md) | Several source databases, different schedules per stream, other targets, Change Tracking customizations |
+| [API reference](docs/api.md) | The component, its extension points, and the Change Tracking classes and constants |
 | [Development](docs/development.md) | Running the unit and smoke tests, and CI |
+| **Change Tracking** | |
+| [Overview and setup](docs/change-tracking/index.md) | When to use it, DBA setup, stream settings, choosing columns, schema drift and validation |
+| [How it works](docs/change-tracking/how-it-works.md) | How each run decides what to load, what lands in the target, and how each kind of source change looks there |
+| [Using the data downstream](docs/change-tracking/downstream.md) | Querying the raw tables, soft deletes, dbt sources and incremental models |
+| [Operations](docs/change-tracking/operations.md) | Checking the last synced version, full reloads, retention, restores, and troubleshooting by error message |
 
 ## Install
 
