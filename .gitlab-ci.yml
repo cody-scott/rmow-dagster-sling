@@ -1,6 +1,8 @@
-# GitLab CI: the same two jobs as .github/workflows/ci.yml.
-#   unit  - pytest (smoke tests skip themselves without SMOKE_MSSQL_HOST)
-#   smoke - the smoke tests against SQL Server 2022 and Postgres 16 service containers
+# GitLab CI: the same two test jobs as .github/workflows/ci.yml, then build and publish.
+#   unit    - pytest (smoke tests skip themselves without SMOKE_MSSQL_HOST)
+#   smoke   - the smoke tests against SQL Server 2022 and Postgres 16 service containers
+#   build   - uv build: the sdist and wheel, kept as artifacts (every pipeline)
+#   publish - uv publish to this project's GitLab package registry (tags only)
 
 # Run for merge requests, the default branch and tags; skip the duplicate branch
 # pipeline when a merge request is open for that branch.
@@ -15,6 +17,8 @@ workflow:
 
 stages:
   - test
+  - build
+  - publish
 
 default:
   image: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
@@ -64,3 +68,33 @@ smoke:
   script:
     # The test waits for SQL Server to accept logins before starting.
     - uv run --extra test --extra smoke pytest tests/test_smoke_sqlserver_postgres.py -v
+
+build:
+  extends: .uv-cache
+  stage: build
+  script:
+    - uv build
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 1 week
+
+# Runs for tags like v0.1.0. The tag must match the version in pyproject.toml,
+# since the registry rejects a second upload of the same version.
+publish:
+  stage: publish
+  needs: [build]
+  rules:
+    - if: $CI_COMMIT_TAG
+  variables:
+    UV_PUBLISH_URL: "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/pypi"
+    UV_PUBLISH_USERNAME: gitlab-ci-token
+    UV_PUBLISH_PASSWORD: "$CI_JOB_TOKEN"
+  script:
+    - VERSION=$(uv version --short)
+    - |
+      if [ "${CI_COMMIT_TAG#v}" != "$VERSION" ]; then
+        echo "Tag $CI_COMMIT_TAG does not match version $VERSION in pyproject.toml" >&2
+        exit 1
+      fi
+    - uv publish

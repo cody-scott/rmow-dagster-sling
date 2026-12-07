@@ -3,8 +3,8 @@
 ```bash
 git clone https://github.com/cody-scott/rmow-dagster-sling.git
 cd rmow-dagster-sling
-pip install -e ".[test]"        # or: uv run --extra test pytest
-pytest
+uv run --extra test pytest
+uv build                         # sdist and wheel into dist/ (uv_build backend)
 ```
 
 ## Test layout
@@ -33,13 +33,12 @@ docker run -d --name smoke-mssql -e ACCEPT_EULA=Y -e 'MSSQL_SA_PASSWORD=Smoke_Te
     -p 14333:1433 mcr.microsoft.com/mssql/server:2022-latest
 docker run -d --name smoke-pg -e POSTGRES_PASSWORD=smoke -p 15432:5432 postgres:16-alpine
 
-pip install -e ".[test,smoke]"
 SMOKE_MSSQL_HOST=localhost SMOKE_MSSQL_PORT=14333 SMOKE_PG_PORT=15432 \
-    pytest tests/test_smoke_sqlserver_postgres.py -v
+    uv run --extra test --extra smoke pytest tests/test_smoke_sqlserver_postgres.py -v
 
 # one test
 SMOKE_MSSQL_HOST=localhost SMOKE_MSSQL_PORT=14333 SMOKE_PG_PORT=15432 \
-    pytest tests/test_smoke_sqlserver_postgres.py -k primary_key_update -v
+    uv run --extra test --extra smoke pytest tests/test_smoke_sqlserver_postgres.py -k primary_key_update -v
 
 docker rm -f smoke-mssql smoke-pg
 ```
@@ -96,6 +95,19 @@ def test_my_own_table(smoke):
 | `smoke (SQL Server -> Postgres)` | The smoke tests, against SQL Server 2022 and Postgres 16 service containers | ~4 min |
 
 `.gitlab-ci.yml` runs the same two jobs on GitLab, for merge requests, the default branch and tags. It uses the `ghcr.io/astral-sh/uv:python3.12-bookworm-slim` image, reaches the databases through the service aliases `mssql` and `postgres`, and caches uv downloads keyed on `uv.lock`. The smoke job needs a runner that can start service containers (the Docker or Kubernetes executor) with enough memory for SQL Server (about 2 GB).
+
+After the tests pass, GitLab also builds and publishes:
+
+| Job | Runs | When |
+| --- | --- | --- |
+| `build` | `uv build`; the sdist and wheel are kept as job artifacts for a week | Every pipeline |
+| `publish` | `uv publish` to the project's GitLab PyPI registry, authenticated with `CI_JOB_TOKEN` | Tags only |
+
+To release, bump the version (`uv version --bump patch`), commit, and push a matching tag (`v0.1.1` or `0.1.1`). The publish job fails if the tag doesn't match the version in `pyproject.toml`. To install from the registry:
+
+```bash
+uv add rmow-dagster-sling --index rmow=https://<gitlab-host>/api/v4/projects/<project-id>/packages/pypi/simple
+```
 
 To see GitHub results from the terminal:
 
