@@ -20,7 +20,7 @@ CREATE TABLE dbo.JOBS (
 ## 1. Install
 
 ```bash
-pip install git+https://github.com/cody-scott/sling-change-tracking.git
+pip install git+https://github.com/cody-scott/rmow-dagster-sling.git
 ```
 
 This installs Dagster, the `sling` Python package and PyYAML. The first time Sling runs, it downloads its binary. If the server can't reach GitHub, install the binary yourself and set `SLING_BINARY=/path/to/sling`.
@@ -53,7 +53,7 @@ Once your config lists more tables, the package can write these statements for y
 
 ```yaml
 # defs/dispatch/defs.yaml
-type: sling_change_tracking.ChangeTrackingComponent
+type: rmow_dagster_sling.ChangeTrackingComponent
 attributes:
   connections:
     MSSQL_DISPATCH:
@@ -102,7 +102,7 @@ You list the columns to copy in `select`, and nothing else is copied. Here `note
 The `dba-setup` command writes the step 2 statements for every Change Tracking stream:
 
 ```bash
-python -m sling_change_tracking dba-setup defs/dispatch/defs.yaml --user svc_sling --retention-days 14
+python -m rmow_dagster_sling dba-setup defs/dispatch/defs.yaml --user svc_sling --retention-days 14
 ```
 
 ```sql

@@ -1,9 +1,9 @@
 # API reference
 
-Everything listed here can be imported from `sling_change_tracking`.
+Everything listed here can be imported from `rmow_dagster_sling`.
 
 ```python
-from sling_change_tracking import ChangeTrackingComponent, SqlServerChangeTracking  # ...
+from rmow_dagster_sling import ChangeTrackingComponent, SqlServerChangeTracking  # ...
 ```
 
 Most projects use only the component, from YAML. The rest is for subclassing it or its source. Anything not listed here is internal and may change.
@@ -17,7 +17,7 @@ Most projects use only the component, from YAML. The rest is for subclassing it 
 
 ### `ChangeTrackingComponent`
 
-A drop-in replacement for `dagster_sling.SlingReplicationCollectionComponent`, registered as `sling_change_tracking.ChangeTrackingComponent`. It takes the same attributes (`connections`, `resource`, and `replications` with `path`, `op`, `translation`, `include_metadata`). Streams with `meta.change_tracking: true` are loaded from Change Tracking; other streams run through Sling as usual. Every stream gets its own op. See [Configuration](configuration.md).
+A drop-in replacement for `dagster_sling.SlingReplicationCollectionComponent`, registered as `rmow_dagster_sling.ChangeTrackingComponent`. It takes the same attributes (`connections`, `resource`, and `replications` with `path`, `op`, `translation`, `include_metadata`). Streams with `meta.change_tracking: true` are loaded from Change Tracking; other streams run through Sling as usual. Every stream gets its own op. See [Configuration](configuration.md).
 
 Methods you can override in a subclass:
 
@@ -27,7 +27,7 @@ Methods you can override in a subclass:
 | `execute_change_tracking(context, sling, replication, spec, source, replication_spec_model, translator)` | Runs one Change Tracking stream: plans the load, runs `sling.replicate`, and yields the `MaterializeResult`. The counterpart of dagster-sling's `execute`, which still runs plain streams. |
 
 ```python
-from sling_change_tracking import ChangeTrackingComponent, SqlServerChangeTracking
+from rmow_dagster_sling import ChangeTrackingComponent, SqlServerChangeTracking
 
 
 class MySource(SqlServerChangeTracking):
@@ -82,7 +82,7 @@ These properties are derived from the fields: `schema_name` (`"dbo"`), `table_na
 Identifiers are checked when the spec is built: see [Validation](configuration.md#validation).
 
 ```python
-from sling_change_tracking import ChangeTrackedTable, SqlServerChangeTracking
+from rmow_dagster_sling import ChangeTrackedTable, SqlServerChangeTracking
 
 spec = ChangeTrackedTable(
     table="dbo.JOBS", primary_key=["id", "job_date"], columns=["status", "amount"],
@@ -106,12 +106,12 @@ A `NamedTuple`. `current` is the database's latest version. `min_valid` is the o
 
 ## Command line
 
-### `python -m sling_change_tracking dba-setup CONFIG --user LOGIN [--retention-days N]`
+### `python -m rmow_dagster_sling dba-setup CONFIG --user LOGIN [--retention-days N]`
 
 Prints the `ALTER DATABASE`, `ALTER TABLE … ENABLE CHANGE_TRACKING` and `GRANT` statements for every Change Tracking stream. It connects to nothing; it only prints. `CONFIG` is a `ChangeTrackingComponent` `defs.yaml`. `--retention-days` defaults to 14.
 
 The SQL each run sends to SQL Server is logged at debug level, so to see it, run the asset and look at the run's debug logs.
 
 ```bash
-python -m sling_change_tracking dba-setup defs/dispatch/defs.yaml --user svc_sling --retention-days 7
+python -m rmow_dagster_sling dba-setup defs/dispatch/defs.yaml --user svc_sling --retention-days 7
 ```

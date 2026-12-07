@@ -1,8 +1,8 @@
 # Development
 
 ```bash
-git clone https://github.com/cody-scott/sling-change-tracking.git
-cd sling-change-tracking
+git clone https://github.com/cody-scott/rmow-dagster-sling.git
+cd rmow-dagster-sling
 pip install -e ".[test]"        # or: uv run --extra test pytest
 pytest
 ```

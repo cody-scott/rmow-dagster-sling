@@ -13,7 +13,7 @@ from dagster_sling import SlingReplicationCollectionComponent
 
 from sling import Connection
 
-from sling_change_tracking import (
+from rmow_dagster_sling import (
     FULL_RELOAD_TAG,
     VERSION_KEY,
     ChangeTrackingComponent,
@@ -22,7 +22,7 @@ from sling_change_tracking import (
 )
 
 DAGSTER_SLING_TYPE = "dagster_sling.SlingReplicationCollectionComponent"
-CHANGE_TRACKING_TYPE = "sling_change_tracking.ChangeTrackingComponent"
+CHANGE_TRACKING_TYPE = "rmow_dagster_sling.ChangeTrackingComponent"
 
 
 class FakeSqliteChangeTracking(SqlServerChangeTracking):
@@ -242,7 +242,7 @@ def test_one_stream_failing_does_not_stop_the_others(sqlite_dbs):
 
 
 def test_change_tracking_in_defaults_applies_to_every_stream():
-    from sling_change_tracking.component import is_change_tracking_stream
+    from rmow_dagster_sling.component import is_change_tracking_stream
 
     replication = {
         "defaults": {"meta": {"change_tracking": True}},
@@ -333,7 +333,7 @@ def test_wildcard_plain_stream_still_loads():
 
 
 def test_command_line_reads_a_component_defs_yaml(tmp_path, monkeypatch, capsys):
-    from sling_change_tracking.__main__ import main
+    from rmow_dagster_sling.__main__ import main
 
     (tmp_path / "replication.yaml").write_text(textwrap.dedent(MIXED_REPLICATION))
     (tmp_path / "defs.yaml").write_text(yaml.safe_dump({
@@ -534,7 +534,7 @@ def test_select_excluding_an_unknown_column_fails_the_run_listing_the_columns(tm
 def test_command_line_dba_setup_prints_grants_for_change_tracking_streams_only(
     tmp_path, monkeypatch, capsys
 ):
-    from sling_change_tracking.__main__ import main
+    from rmow_dagster_sling.__main__ import main
 
     (tmp_path / "replication.yaml").write_text(textwrap.dedent("""
         source: SRC
@@ -559,7 +559,7 @@ def test_command_line_dba_setup_prints_grants_for_change_tracking_streams_only(
 
 
 def test_command_line_rejects_a_file_that_is_not_a_defs_yaml(tmp_path, monkeypatch, capsys):
-    from sling_change_tracking.__main__ import main
+    from rmow_dagster_sling.__main__ import main
 
     (tmp_path / "tables.yaml").write_text("defaults: {source_conn: SRC}\ntables: [{table: dbo.JOBS}]\n")
     monkeypatch.setattr("sys.argv", ["prog", "dba-setup", str(tmp_path / "tables.yaml"), "--user", "svc"])

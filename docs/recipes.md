@@ -104,7 +104,7 @@ A job with the full-reload tag already set lets anyone reload from the UI with o
 ```python
 # defs/dispatch_jobs.py
 import dagster as dg
-from sling_change_tracking import FULL_RELOAD_TAG
+from rmow_dagster_sling import FULL_RELOAD_TAG
 
 dispatch_full_reload = dg.define_asset_job(
     name="dispatch_full_reload",
@@ -161,7 +161,7 @@ The target gets `customer_id`, `first_name`, `last_name` and `created_on`, plus 
 
 ```python
 # my_project/components.py
-from sling_change_tracking import ChangeTrackingComponent, SqlServerChangeTracking
+from rmow_dagster_sling import ChangeTrackingComponent, SqlServerChangeTracking
 
 
 class TagSourceSystem(SqlServerChangeTracking):
@@ -226,7 +226,7 @@ To test your Dagster code without a SQL Server, subclass `SqlServerChangeTrackin
 ```python
 # tests/test_my_defs.py
 from sling import Connection
-from sling_change_tracking import ChangeTrackingComponent, ChangeTrackingVersions, SqlServerChangeTracking
+from rmow_dagster_sling import ChangeTrackingComponent, ChangeTrackingVersions, SqlServerChangeTracking
 
 
 class FakeSqliteChangeTracking(SqlServerChangeTracking):

@@ -35,7 +35,7 @@ To read the version in code, for example in a sensor or a health check:
 
 ```python
 import dagster as dg
-from sling_change_tracking import VERSION_KEY
+from rmow_dagster_sling import VERSION_KEY
 
 instance = dg.DagsterInstance.get()
 event = instance.get_latest_materialization_event(dg.AssetKey(["target", "dbo", "jobs"]))
@@ -132,7 +132,7 @@ Whenever you recreate or repoint a target, run a [full reload](#full-reload) of 
 2. Have a DBA enable Change Tracking on it and grant access. To print the statements:
 
    ```bash
-   python -m sling_change_tracking dba-setup defs/dispatch/defs.yaml --user svc_sling
+   python -m rmow_dagster_sling dba-setup defs/dispatch/defs.yaml --user svc_sling
    ```
 
 3. Deploy. Its first run is a snapshot. The SQL it ran is in the run's debug logs.

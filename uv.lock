@@ -1089,25 +1089,7 @@ wheels = [
 ]
 
 [[package]]
-name = "six"
-version = "1.17.0"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/94/e7/b2c673351809dca68a0e064b6af791aa332cf192da575fd474ed7d6f16a2/six-1.17.0.tar.gz", hash = "sha256:ff70335d468e7eb6ec65b95b99d3a2836546063f63acc5171de367e834932a81", size = 34031, upload-time = "2024-12-04T17:35:28.174Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl", hash = "sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274", size = 11050, upload-time = "2024-12-04T17:35:26.475Z" },
-]
-
-[[package]]
-name = "sling"
-version = "1.6.8"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/25/03/52ecd761607bfcbd7651a7ac62f5c4453f82757a29aff5d76b32af9f15e1/sling-1.6.8.tar.gz", hash = "sha256:9f1cb8d9e68ba67364f5263a4b209acc530669cfa12deb3c64b0f109fc202b8e", size = 104451, upload-time = "2026-11-25T17:32:09.641Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/48/c9/a6c5ad3204a49c229d698eb608af169bb9376daa4dab04dbeed5476b363c/sling-1.6.8-py3-none-any.whl", hash = "sha256:c9107915e7745eecf6862dc94af390d746e9c1e65a81224adeb847f749911d1c", size = 52582, upload-time = "2026-11-25T17:32:08.517Z" },
-]
-
-[[package]]
-name = "sling-change-tracking"
+name = "rmow-dagster-sling"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
@@ -1137,6 +1119,24 @@ requires-dist = [
     { name = "sling", specifier = ">=1.6" },
 ]
 provides-extras = ["test", "smoke"]
+
+[[package]]
+name = "six"
+version = "1.17.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/94/e7/b2c673351809dca68a0e064b6af791aa332cf192da575fd474ed7d6f16a2/six-1.17.0.tar.gz", hash = "sha256:ff70335d468e7eb6ec65b95b99d3a2836546063f63acc5171de367e834932a81", size = 34031, upload-time = "2024-12-04T17:35:28.174Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl", hash = "sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274", size = 11050, upload-time = "2024-12-04T17:35:26.475Z" },
+]
+
+[[package]]
+name = "sling"
+version = "1.6.8"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/25/03/52ecd761607bfcbd7651a7ac62f5c4453f82757a29aff5d76b32af9f15e1/sling-1.6.8.tar.gz", hash = "sha256:9f1cb8d9e68ba67364f5263a4b209acc530669cfa12deb3c64b0f109fc202b8e", size = 104451, upload-time = "2026-11-25T17:32:09.641Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/48/c9/a6c5ad3204a49c229d698eb608af169bb9376daa4dab04dbeed5476b363c/sling-1.6.8-py3-none-any.whl", hash = "sha256:c9107915e7745eecf6862dc94af390d746e9c1e65a81224adeb847f749911d1c", size = 52582, upload-time = "2026-11-25T17:32:08.517Z" },
+]
 
 [[package]]
 name = "sling-mac-arm64"

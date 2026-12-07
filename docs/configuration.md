@@ -17,7 +17,7 @@
 
 ```yaml
 # defs/dispatch/defs.yaml (identical to dagster-sling's except `type`)
-type: sling_change_tracking.ChangeTrackingComponent
+type: rmow_dagster_sling.ChangeTrackingComponent
 attributes:
   connections:
     MSSQL_DISPATCH:
@@ -263,5 +263,5 @@ Errors that need the table's columns, such as excluding a column that doesn't ex
 `dba-setup` reads the component's `defs.yaml` and prints the SQL Server statements for its Change Tracking streams. See the [API reference](api.md#command-line).
 
 ```bash
-python -m sling_change_tracking dba-setup defs/dispatch/defs.yaml --user svc_sling
+python -m rmow_dagster_sling dba-setup defs/dispatch/defs.yaml --user svc_sling
 ```
