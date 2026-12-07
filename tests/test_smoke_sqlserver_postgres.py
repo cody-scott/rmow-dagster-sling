@@ -24,7 +24,7 @@ import pytest
 import yaml
 from dagster.components.testing import create_defs_folder_sandbox
 
-from sling_change_tracking import FULL_RELOAD_TAG, VERSION_KEY, ChangeTrackingComponent, SqlServerChangeTracking
+from rmow_dagster_sling import FULL_RELOAD_TAG, VERSION_KEY, ChangeTrackingComponent, SqlServerChangeTracking
 
 pytestmark = pytest.mark.skipif(not os.environ.get("SMOKE_MSSQL_HOST"), reason="SMOKE_MSSQL_HOST not set")
 
@@ -622,7 +622,7 @@ def test_component_drop_in_with_change_tracking_and_plain_streams(smoke, monkeyp
     mssql("insert dbo.STATUS_CODES values ('O', 'open')")
 
     defs_yaml = {
-        "type": "sling_change_tracking.ChangeTrackingComponent",
+        "type": "rmow_dagster_sling.ChangeTrackingComponent",
         "attributes": {
             "connections": {
                 "INLINE_MSSQL": {

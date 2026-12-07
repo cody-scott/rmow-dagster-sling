@@ -16,7 +16,7 @@ Use it as a drop-in replacement for dagster_sling.SlingReplicationCollectionComp
 `meta: {change_tracking: true}` on the Change Tracking streams of the replication.yaml:
 
     # defs.yaml
-    type: sling_change_tracking.ChangeTrackingComponent
+    type: rmow_dagster_sling.ChangeTrackingComponent
     attributes: {connections: ..., replications: [{path: replication.yaml}]}
 
     # replication.yaml

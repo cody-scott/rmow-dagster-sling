@@ -1,4 +1,4 @@
-# sling-change-tracking
+# rmow-dagster-sling
 
 Replicate SQL Server **Change Tracking** tables to Snowflake (or any other [Sling](https://slingdata.io) target) as [Dagster](https://dagster.io) assets, one asset per table, through a drop-in replacement for dagster-sling's component.
 
@@ -41,7 +41,7 @@ GRANT SELECT ON [dbo].[JOBS] TO [svc_sling];
 
 ```yaml
 # defs/dispatch/defs.yaml
-type: sling_change_tracking.ChangeTrackingComponent   # was dagster_sling.SlingReplicationCollectionComponent
+type: rmow_dagster_sling.ChangeTrackingComponent   # was dagster_sling.SlingReplicationCollectionComponent
 attributes:
   connections:
     MSSQL_DISPATCH:
@@ -95,7 +95,7 @@ Every stream becomes its own op and asset, so streams run in parallel and one fa
 ## Install
 
 ```bash
-pip install git+https://github.com/cody-scott/sling-change-tracking.git
+pip install git+https://github.com/cody-scott/rmow-dagster-sling.git
 ```
 
 Needs Python 3.11+, Dagster 1.10+, dagster-sling and Sling 1.6+. The `sling` Python package downloads the Sling binary on first use.

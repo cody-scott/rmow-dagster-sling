@@ -1,10 +1,10 @@
 import dagster as dg
 import pytest
 
-from sling_change_tracking import ChangeTrackedTable, ChangeTrackingVersions, SqlServerChangeTracking
-from sling_change_tracking.planning import FULL_REFRESH, INCREMENTAL, plan_load
-from sling_change_tracking.assets import resolve_columns
-from sling_change_tracking.config import parse_select
+from rmow_dagster_sling import ChangeTrackedTable, ChangeTrackingVersions, SqlServerChangeTracking
+from rmow_dagster_sling.planning import FULL_REFRESH, INCREMENTAL, plan_load
+from rmow_dagster_sling.assets import resolve_columns
+from rmow_dagster_sling.config import parse_select
 
 
 def table(name, primary_key, columns):

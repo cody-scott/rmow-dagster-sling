@@ -1,6 +1,6 @@
 """Print the SQL Server statements a DBA runs to set up Change Tracking for this package.
 
-    python -m sling_change_tracking dba-setup defs.yaml --user svc_sling
+    python -m rmow_dagster_sling dba-setup defs.yaml --user svc_sling
 
 CONFIG is the defs.yaml of a ChangeTrackingComponent. Only its Change Tracking streams are used.
 
@@ -28,7 +28,7 @@ def _dba_setup(specs: list[ChangeTrackedTable], user: str, retention_days: int) 
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="python -m sling_change_tracking")
+    parser = argparse.ArgumentParser(prog="python -m rmow_dagster_sling")
     commands = parser.add_subparsers(dest="command", required=True)
 
     dba = commands.add_parser("dba-setup", help="print the SQL Server statements a DBA must run")

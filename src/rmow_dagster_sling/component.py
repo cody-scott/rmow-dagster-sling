@@ -3,7 +3,7 @@
 The defs.yaml and replication.yaml are the same as dagster-sling's; only `type:` changes:
 
     # defs/dispatch/defs.yaml
-    type: sling_change_tracking.ChangeTrackingComponent
+    type: rmow_dagster_sling.ChangeTrackingComponent
     attributes:
       connections:
         MSSQL_DISPATCH:
