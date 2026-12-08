@@ -1,5 +1,5 @@
 # GitLab CI: the same two test jobs as .github/workflows/ci.yml, then build and publish.
-#   unit    - pytest (smoke tests skip themselves without SMOKE_MSSQL_HOST)
+#   unit    - pytest with coverage (smoke tests skip themselves without SMOKE_MSSQL_HOST)
 #   smoke   - the smoke tests against SQL Server 2022 and Postgres 16 service containers
 #   build   - uv build: the sdist and wheel, kept as artifacts (every pipeline)
 #   publish - uv publish to this project's GitLab package registry (tags only)
@@ -43,7 +43,18 @@ unit:
   extends: .uv-cache
   stage: test
   script:
-    - uv run --extra test pytest -v
+    - uv run --extra test pytest -v --cov --cov-report=term --cov-report=xml
+  # Shows the total on the pipeline and MR, and the per-line report in the MR diff.
+  coverage: '/^TOTAL.*\s(\d+(?:\.\d+)?)%/'
+  artifacts:
+    when: always
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+    paths:
+      - coverage.xml
+    expire_in: 1 week
 
 smoke:
   extends: .uv-cache
