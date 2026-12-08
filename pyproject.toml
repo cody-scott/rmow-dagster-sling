@@ -12,7 +12,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = [
+    "pytest>=8",
+    "pytest-cov>=7.1.0",
+]
 smoke = ["python-tds>=1.15", "psycopg[binary]>=3.1"]
 
 [project.entry-points."dagster_dg_cli.registry_modules"]
@@ -25,3 +28,11 @@ build-backend = "uv_build"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 filterwarnings = ["ignore::DeprecationWarning", "ignore::UserWarning"]
+
+[tool.coverage.run]
+source = ["rmow_dagster_sling"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
