@@ -214,3 +214,24 @@ def test_resolve_columns_failures_say_what_to_do():
         resolve_columns(unresolved(), FakeColumns([]))
     with pytest.raises(dg.Failure, match="Available columns.*Fix the stream's select"):
         resolve_columns(unresolved(exclude=["nope"]), FakeColumns(AVAILABLE))
+
+
+def test_source_queries_turn_off_slings_default_row_cap(monkeypatch):
+    """Without limit=0, Sling wraps queries in `select top 100 * from (...)`."""
+    calls = []
+
+    class FakeConnection:
+        def __init__(self, name):
+            self.name = name
+
+        def exec(self, sql, limit=None):
+            calls.append(limit)
+            if "CHANGE_TRACKING_CURRENT_VERSION" in sql:
+                return [{"CURRENT_VERSION": 5, "MIN_VALID_VERSION": 1}]
+            return [{"COLUMN_NAME": f"c{i}"} for i in range(150)]
+
+    monkeypatch.setattr("rmow_dagster_sling.source.Connection", FakeConnection)
+
+    assert SOURCE.get_versions(SPEC) == ChangeTrackingVersions(5, 1)
+    assert SOURCE.get_columns(SPEC) == [f"c{i}" for i in range(150)]
+    assert calls == [0, 0]

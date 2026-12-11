@@ -17,6 +17,16 @@ CHANGE_OP_COLUMN = "change_op"
 CHANGE_VERSION_COLUMN = "change_version"
 
 
+def _query(conn: str, sql: str) -> list[dict]:
+    """Run `sql` on the source and return every row.
+
+    `limit=0` turns off the CLI's default 100-row cap. Without it Sling wraps the
+    query in `select top 100 * from (...)`, which drops columns past the 100th
+    and doesn't guarantee the inner `order by`.
+    """
+    return Connection(conn).exec(sql, limit=0)
+
+
 class ChangeTrackingVersions(NamedTuple):
     current: int    # latest committed change in the database
     min_valid: int  # oldest version still retained for this table
@@ -30,7 +40,7 @@ class SqlServerChangeTracking:
     """
 
     def get_versions(self, spec: ChangeTrackedTable) -> ChangeTrackingVersions:
-        rows = Connection(spec.source_conn).exec(f"""
+        rows = _query(spec.source_conn, f"""
             select
                 CHANGE_TRACKING_CURRENT_VERSION()                              as current_version,
                 CHANGE_TRACKING_MIN_VALID_VERSION(OBJECT_ID('{spec.table}'))   as min_valid_version
@@ -47,7 +57,7 @@ class SqlServerChangeTracking:
 
     def get_columns(self, spec: ChangeTrackedTable) -> list[str]:
         """The table's column names, in table order. Called only when `select` doesn't list them."""
-        rows = Connection(spec.source_conn).exec(f"""
+        rows = _query(spec.source_conn, f"""
             select COLUMN_NAME as column_name
             from INFORMATION_SCHEMA.COLUMNS
             where TABLE_SCHEMA = '{spec.schema_name}' and TABLE_NAME = '{spec.table_name}'
